@@ -33,7 +33,7 @@ import {
   exportTileSetAsMbtiles,
   renderPrintSheetCanvas,
 } from './utils/exporters';
-import { computeGeoJsonBounds, computePrintFrameBounds } from './utils/geo';
+import { computeGeoJsonBounds, computePrintFrameBounds, formatBytes } from './utils/geo';
 import {
   deleteCustomBaseSource,
   deleteTileSet,
@@ -379,12 +379,14 @@ export default function App() {
   };
 
   const handleExportSavedTileSetKmz = async (tileSet: DownloadedTileSet) => {
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setIsExportingTiles(true);
     setExportError(null);
-    setExportProgressPct(10);
+    setExportProgressPct(5);
     setExportProgressLabel(`Building KMZ for ${tileSet.name}…`);
     try {
-      await exportKmzImagery({
+      const result = await exportKmzImagery({
         name: tileSet.name,
         bounds: tileSet.bounds,
         zoom: tileSet.maxZoom,
@@ -393,17 +395,22 @@ export default function App() {
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
         burnVectors: vectorLayers.filter((v) => v.visible),
+        signal: controller.signal,
         onProgress: (pct, msg) => {
           setExportProgressPct(pct);
           setExportProgressLabel(msg);
         },
       });
-      notify(`Exported ${tileSet.name}.kmz`, 'success');
+      notify(
+        `Exported ${result.filename} (${formatBytes(result.sizeBytes)} · ${result.tileCount.toLocaleString()} tiles).`,
+        'success'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'KMZ export failed.';
       setExportError(msg);
       notify(msg, 'error');
     } finally {
+      exportAbortRef.current = null;
       setIsExportingTiles(false);
       setExportProgressLabel(null);
     }
@@ -502,13 +509,15 @@ export default function App() {
   const handleExportAoiKmz = async () => {
     if (!aoiBounds) return;
     const source = allBaseSources.find((s) => s.id === tileExportConfig.sourceId) ?? activeBaseLayer;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setIsExportingTiles(true);
     setExportError(null);
-    setExportProgressPct(5);
+    setExportProgressPct(4);
     setExportProgressLabel('Building KMZ imagery archive…');
 
     try {
-      await exportKmzImagery({
+      const result = await exportKmzImagery({
         name: tileExportConfig.packageName || `${source.name} KMZ`,
         bounds: aoiBounds,
         zoom: tileExportConfig.kmzZoom,
@@ -519,17 +528,22 @@ export default function App() {
         burnVectors: tileExportConfig.kmzBurnVectors
           ? vectorLayers.filter((v) => v.visible)
           : undefined,
+        signal: controller.signal,
         onProgress: (pct, msg) => {
           setExportProgressPct(pct);
           setExportProgressLabel(msg);
         },
       });
-      notify('Exported KMZ imagery archive.', 'success');
+      notify(
+        `Exported ${result.filename} (${formatBytes(result.sizeBytes)} · ${result.tileCount.toLocaleString()} tiles).`,
+        'success'
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'KMZ export failed.';
       setExportError(msg);
       notify(msg, 'error');
     } finally {
+      exportAbortRef.current = null;
       setIsExportingTiles(false);
       setExportProgressLabel(null);
     }

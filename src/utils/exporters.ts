@@ -14,6 +14,7 @@ import {
   buildProxyTileUrl,
   computePrintFrameBounds,
   enumerateTilesForBbox,
+  formatBytes,
   formatCoord,
   getPaperDimensionsIn,
   lngLatToTileFloat,
@@ -1512,6 +1513,38 @@ export async function exportAoiAsMbtilesJob(
 
 // --- Export Garmin / Google Earth KMZ GroundOverlay Imagery ---
 
+export const MAX_KMZ_BYTES = 30 * 1024 * 1024; // 30 MB hard file size cap
+export const MAX_KMZ_TILES = 4000; // Up to 4,000 base tiles (250 1024×1024 blocks)
+
+export interface KmzExportResult {
+  filename: string;
+  sizeBytes: number;
+  tileCount: number;
+  blockCount: number;
+}
+
+function pickInitialKmzJpegQuality(totalBlocks: number): number {
+  if (totalBlocks <= 90) return 0.86;
+  if (totalBlocks <= 150) return 0.78;
+  if (totalBlocks <= 225) return 0.7;
+  return 0.62;
+}
+
+export function estimateKmzSizeBytes(tileCount: number): number {
+  if (tileCount <= 0) return 0;
+  const blocks = Math.ceil(tileCount / 16);
+  const bytesPerTile =
+    blocks <= 90 ? 12200 : blocks <= 150 ? 9100 : blocks <= 225 ? 7200 : 6000;
+  const overhead = Math.max(8192, blocks * 512);
+  return Math.min(MAX_KMZ_BYTES, Math.round(tileCount * bytesPerTile + overhead));
+}
+
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
+  return new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), 'image/jpeg', quality)
+  );
+}
+
 export async function exportKmzImagery(options: {
   name: string;
   bounds: BoundingBox;
@@ -1520,9 +1553,20 @@ export async function exportKmzImagery(options: {
   tileSet?: DownloadedTileSet;
   burnRasters?: RasterOverlay[];
   burnVectors?: VectorLayer[];
+  signal?: AbortSignal;
   onProgress?: (pct: number, msg: string) => void;
-}): Promise<void> {
-  const { name, bounds, zoom, source, tileSet, burnRasters = [], burnVectors, onProgress } = options;
+}): Promise<KmzExportResult> {
+  const {
+    name,
+    bounds,
+    zoom,
+    source,
+    tileSet,
+    burnRasters = [],
+    burnVectors,
+    signal,
+    onProgress,
+  } = options;
   const nw = lngLatToTileFloat(bounds.west, bounds.north, zoom);
   const se = lngLatToTileFloat(bounds.east, bounds.south, zoom);
 
@@ -1533,80 +1577,55 @@ export async function exportKmzImagery(options: {
 
   const cols = maxTx - minTx + 1;
   const rows = maxTy - minTy + 1;
+  const totalTiles = cols * rows;
 
-  if (cols * rows > 400) {
+  if (totalTiles > MAX_KMZ_TILES) {
     throw new Error(
-      `KMZ export at zoom ${zoom} requires ${cols * rows} base tiles. Lower the KMZ zoom level or shrink the area.`
+      `KMZ export at zoom ${zoom} requires ${totalTiles.toLocaleString()} base tiles (max ${MAX_KMZ_TILES.toLocaleString()} tiles / 30 MB cap). Lower KMZ Detail Zoom or shrink the area.`
     );
   }
 
-  onProgress?.(10, `Gathering ${cols * rows} tiles for KMZ super-overlay...`);
-
-  // Build map of loaded tile images
-  const tileMap = new Map<string, HTMLImageElement>();
-
-  if (tileSet) {
-    const stored = await getAllTilesForSet(tileSet.id);
-    const matching = stored.filter((t) => t.z === zoom);
-    for (let i = 0; i < matching.length; i++) {
-      const rec = matching[i];
-      try {
-        const img = await blobToImageBitmapOrImg(rec.blob);
-        tileMap.set(`${rec.x}_${rec.y}`, img);
-      } catch {
-        // Skip invalid blob
-      }
-      if (i % 10 === 0) {
-        onProgress?.(10 + Math.round((i / Math.max(1, matching.length)) * 45), 'Decoding cached tiles...');
-      }
-    }
-  } else if (source) {
-    const coords: Array<{ x: number; y: number }> = [];
-    for (let ty = minTy; ty <= maxTy; ty++) {
-      for (let tx = minTx; tx <= maxTx; tx++) {
-        coords.push({ x: tx, y: ty });
-      }
-    }
-    let done = 0;
-    await runWithConcurrency(coords, 6, async (c) => {
-      const img = await fetchImageFromUrl(buildProxyTileUrl(source, zoom, c.x, c.y));
-      if (img) tileMap.set(`${c.x}_${c.y}`, img);
-      done++;
-      onProgress?.(10 + Math.round((done / coords.length) * 40), `Fetching tiles (${done}/${coords.length})...`);
-    });
+  if (signal?.aborted) {
+    throw new Error('KMZ export cancelled.');
   }
 
-  // Fetch any overlapping GeoTIFF imagery overlay tiles to bake into KMZ blocks
+  onProgress?.(4, `Preparing ${totalTiles.toLocaleString()} tiles for KMZ super-overlay...`);
+
+  // Index cached tile blobs without decoding all images into GPU memory at once
+  const cachedTileBlobs = new Map<string, Blob>();
+  if (tileSet) {
+    const stored = await getAllTilesForSet(tileSet.id);
+    for (const rec of stored) {
+      if (rec.z === zoom) {
+        cachedTileBlobs.set(`${rec.x}_${rec.y}`, rec.blob);
+      }
+    }
+  }
+
   const activeRasters = burnRasters.filter(
     (r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds)
   );
-  const rasterTileMaps = new Map<string, Map<string, HTMLImageElement>>();
-  if (activeRasters.length > 0) {
-    onProgress?.(52, 'Baking GeoTIFF imagery overlays into KMZ...');
-    for (const raster of activeRasters) {
-      const rMap = new Map<string, HTMLImageElement>();
-      const rCoords: Array<{ x: number; y: number }> = [];
-      for (let ty = minTy; ty <= maxTy; ty++) {
-        for (let tx = minTx; tx <= maxTx; tx++) {
-          if (boundsIntersect(tileToBounds(tx, ty, zoom), raster.bounds)) {
-            rCoords.push({ x: tx, y: ty });
-          }
-        }
-      }
-      await runWithConcurrency(rCoords, 6, async (c) => {
-        const img = await fetchImageFromUrl(
-          `/api/rasters/${encodeURIComponent(raster.id)}/tiles/${zoom}/${c.x}/${c.y}.png`
-        );
-        if (img && img.naturalWidth > 1) {
-          rMap.set(`${c.x}_${c.y}`, img);
-        }
-      });
-      rasterTileMaps.set(raster.id, rMap);
-    }
-  }
 
   // Group into Garmin/Google Earth-friendly blocks of 4×4 tiles (1024×1024 px max per JPEG)
   const BLOCK = 4;
+  const blocks: Array<{ bx: number; by: number; bwTiles: number; bhTiles: number }> = [];
+  for (let by = minTy; by <= maxTy; by += BLOCK) {
+    for (let bx = minTx; bx <= maxTx; bx += BLOCK) {
+      blocks.push({
+        bx,
+        by,
+        bwTiles: Math.min(BLOCK, maxTx - bx + 1),
+        bhTiles: Math.min(BLOCK, maxTy - by + 1),
+      });
+    }
+  }
+
+  const totalBlocks = blocks.length;
+  const zipAndKmlOverhead = Math.max(96 * 1024, totalBlocks * 560);
+  const maxImageBytes = MAX_KMZ_BYTES - zipAndKmlOverhead;
+  const baseQuality = pickInitialKmzJpegQuality(totalBlocks);
+  const MIN_JPEG_QUALITY = 0.42;
+
   const zip = new JSZip();
   const filesFolder = zip.folder('files');
   const overlays: string[] = [];
@@ -1614,77 +1633,171 @@ export async function exportKmzImagery(options: {
   const escapeXml = (s: string) =>
     s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-  let blockIdx = 0;
-  const totalBlocks = Math.ceil(cols / BLOCK) * Math.ceil(rows / BLOCK);
+  const canvas = document.createElement('canvas');
+  let accumulatedImageBytes = 0;
 
-  for (let by = minTy; by <= maxTy; by += BLOCK) {
-    for (let bx = minTx; bx <= maxTx; bx += BLOCK) {
-      const bwTiles = Math.min(BLOCK, maxTx - bx + 1);
-      const bhTiles = Math.min(BLOCK, maxTy - by + 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = bwTiles * 256;
-      canvas.height = bhTiles * 256;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) continue;
+  for (let i = 0; i < totalBlocks; i++) {
+    if (signal?.aborted) {
+      throw new Error('KMZ export cancelled.');
+    }
 
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const { bx, by, bwTiles, bhTiles } = blocks[i];
+    const blockTileCoords: Array<{ tx: number; ty: number; dx: number; dy: number }> = [];
+    for (let dy = 0; dy < bhTiles; dy++) {
+      for (let dx = 0; dx < bwTiles; dx++) {
+        blockTileCoords.push({ tx: bx + dx, ty: by + dy, dx, dy });
+      }
+    }
 
-      let hasAnyTile = false;
-      for (let dy = 0; dy < bhTiles; dy++) {
-        for (let dx = 0; dx < bwTiles; dx++) {
-          const key = `${bx + dx}_${by + dy}`;
-          const img = tileMap.get(key);
-          if (img) {
-            ctx.drawImage(img, dx * 256, dy * 256, 256, 256);
-            hasAnyTile = true;
-          }
-          for (const raster of activeRasters) {
-            const ovImg = rasterTileMaps.get(raster.id)?.get(key);
-            if (ovImg) {
-              ctx.save();
-              ctx.globalAlpha = raster.opacity;
-              ctx.drawImage(ovImg, dx * 256, dy * 256, 256, 256);
-              ctx.restore();
-              hasAnyTile = true;
-            }
-          }
+    // Fetch/decode only the tiles needed for this single 4×4 block so RAM stays bounded
+    const blockBaseImages = new Map<string, HTMLImageElement>();
+    if (tileSet) {
+      for (const c of blockTileCoords) {
+        const key = `${c.tx}_${c.ty}`;
+        const blob = cachedTileBlobs.get(key);
+        if (!blob) continue;
+        try {
+          const img = await blobToImageBitmapOrImg(blob);
+          blockBaseImages.set(key, img);
+        } catch {
+          // Skip invalid cached blob
         }
       }
-      if (!hasAnyTile) continue;
+    } else if (source) {
+      await runWithConcurrency(blockTileCoords, 8, async (c) => {
+        if (signal?.aborted) return;
+        const img = await fetchImageFromUrl(buildProxyTileUrl(source, zoom, c.tx, c.ty));
+        if (img) blockBaseImages.set(`${c.tx}_${c.ty}`, img);
+      });
+    }
 
-      const nwBounds = tileToBounds(bx, by, zoom);
-      const seBounds = tileToBounds(bx + bwTiles - 1, by + bhTiles - 1, zoom);
-      const blockBounds: BoundingBox = {
-        north: nwBounds.north,
-        west: nwBounds.west,
-        south: seBounds.south,
-        east: seBounds.east,
+    if (signal?.aborted) {
+      throw new Error('KMZ export cancelled.');
+    }
+
+    // Fetch overlapping GeoTIFF overlay tiles for this block
+    const blockRasterImages = new Map<string, Map<string, HTMLImageElement>>();
+    if (activeRasters.length > 0) {
+      const nwBlockBounds = tileToBounds(bx, by, zoom);
+      const seBlockBounds = tileToBounds(bx + bwTiles - 1, by + bhTiles - 1, zoom);
+      const blockGeoBounds: BoundingBox = {
+        north: nwBlockBounds.north,
+        west: nwBlockBounds.west,
+        south: seBlockBounds.south,
+        east: seBlockBounds.east,
       };
-
-      if (burnVectors && burnVectors.length > 0) {
-        drawVectorsOnMapRect(
-          ctx,
-          burnVectors,
-          blockBounds,
-          0,
-          0,
-          canvas.width,
-          canvas.height,
-          zoom,
-          1
+      for (const raster of activeRasters) {
+        if (!boundsIntersect(blockGeoBounds, raster.bounds)) continue;
+        const rMap = new Map<string, HTMLImageElement>();
+        const rCoords = blockTileCoords.filter((c) =>
+          boundsIntersect(tileToBounds(c.tx, c.ty, zoom), raster.bounds)
         );
+        await runWithConcurrency(rCoords, 8, async (c) => {
+          if (signal?.aborted) return;
+          const img = await fetchImageFromUrl(
+            `/api/rasters/${encodeURIComponent(raster.id)}/tiles/${zoom}/${c.tx}/${c.ty}.png`
+          );
+          if (img && img.naturalWidth > 1) {
+            rMap.set(`${c.tx}_${c.ty}`, img);
+          }
+        });
+        blockRasterImages.set(raster.id, rMap);
       }
+    }
 
-      const jpgBlob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.88)
+    const targetW = bwTiles * 256;
+    const targetH = bhTiles * 256;
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) continue;
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(0, 0, targetW, targetH);
+
+    let hasAnyTile = false;
+    for (const c of blockTileCoords) {
+      const key = `${c.tx}_${c.ty}`;
+      const img = blockBaseImages.get(key);
+      if (img) {
+        ctx.drawImage(img, c.dx * 256, c.dy * 256, 256, 256);
+        hasAnyTile = true;
+      }
+      for (const raster of activeRasters) {
+        const ovImg = blockRasterImages.get(raster.id)?.get(key);
+        if (ovImg) {
+          ctx.save();
+          ctx.globalAlpha = raster.opacity;
+          ctx.drawImage(ovImg, c.dx * 256, c.dy * 256, 256, 256);
+          ctx.restore();
+          hasAnyTile = true;
+        }
+      }
+    }
+    if (!hasAnyTile) continue;
+
+    const nwBounds = tileToBounds(bx, by, zoom);
+    const seBounds = tileToBounds(bx + bwTiles - 1, by + bhTiles - 1, zoom);
+    const blockBounds: BoundingBox = {
+      north: nwBounds.north,
+      west: nwBounds.west,
+      south: seBounds.south,
+      east: seBounds.east,
+    };
+
+    if (burnVectors && burnVectors.length > 0) {
+      drawVectorsOnMapRect(
+        ctx,
+        burnVectors,
+        blockBounds,
+        0,
+        0,
+        targetW,
+        targetH,
+        zoom,
+        1
       );
-      if (!jpgBlob) continue;
+    }
 
-      const fileName = `tile_${by}_${bx}.jpg`;
-      filesFolder?.file(fileName, jpgBlob);
+    // Dynamically adjust JPEG quality if needed to stay under the 30 MB KMZ cap
+    const remainingBytes = Math.max(0, maxImageBytes - accumulatedImageBytes);
+    const remainingBlocks = totalBlocks - i;
+    const perBlockTarget = Math.min(
+      remainingBytes,
+      Math.floor((remainingBytes / remainingBlocks) * 1.15)
+    );
 
-      overlays.push(`    <GroundOverlay>
+    let currentQuality = baseQuality;
+    let jpgBlob = await canvasToJpegBlob(canvas, currentQuality);
+    if (!jpgBlob) continue;
+
+    if (jpgBlob.size > perBlockTarget && currentQuality > MIN_JPEG_QUALITY) {
+      const ratio = Math.max(0.25, perBlockTarget / Math.max(1, jpgBlob.size));
+      currentQuality = Math.max(
+        MIN_JPEG_QUALITY,
+        Math.min(currentQuality - 0.08, currentQuality * Math.sqrt(ratio))
+      );
+      const reencoded = await canvasToJpegBlob(canvas, currentQuality);
+      if (reencoded) jpgBlob = reencoded;
+
+      if (jpgBlob.size > perBlockTarget && currentQuality > MIN_JPEG_QUALITY) {
+        const floorEncoded = await canvasToJpegBlob(canvas, MIN_JPEG_QUALITY);
+        if (floorEncoded) jpgBlob = floorEncoded;
+      }
+    }
+
+    if (accumulatedImageBytes + jpgBlob.size > maxImageBytes) {
+      throw new Error(
+        `KMZ imagery exceeded the 30 MB cap at block ${i + 1}/${totalBlocks}. Lower KMZ Detail Zoom by 1 or shrink the Area of Interest.`
+      );
+    }
+
+    const fileName = `tile_${by}_${bx}.jpg`;
+    // JPEGs are already compressed; STORE avoids redundant deflate work and speeds up large exports
+    filesFolder?.file(fileName, jpgBlob, { compression: 'STORE' });
+    accumulatedImageBytes += jpgBlob.size;
+
+    overlays.push(`    <GroundOverlay>
       <name>${escapeXml(name)} (${bx},${by})</name>
       <drawOrder>50</drawOrder>
       <Icon>
@@ -1698,12 +1811,10 @@ export async function exportKmzImagery(options: {
       </LatLonBox>
     </GroundOverlay>`);
 
-      blockIdx++;
-      onProgress?.(
-        55 + Math.round((blockIdx / Math.max(1, totalBlocks)) * 35),
-        `Encoding KMZ tiles (${blockIdx}/${totalBlocks})...`
-      );
-    }
+    onProgress?.(
+      5 + Math.round(((i + 1) / Math.max(1, totalBlocks)) * 87),
+      `Building KMZ (${i + 1}/${totalBlocks} blocks · ${formatBytes(accumulatedImageBytes)} / 30 MB)...`
+    );
   }
 
   if (overlays.length === 0) {
@@ -1719,9 +1830,24 @@ ${overlays.join('\n')}
   </Folder>
 </kml>`;
 
-  zip.file('doc.kml', docKml);
-  onProgress?.(92, 'Compressing .kmz archive...');
-  const kmzBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
-  triggerFileDownload(kmzBlob, `${sanitizeFileSlug(name)}.kmz`);
-  onProgress?.(100, 'KMZ exported.');
+  zip.file('doc.kml', docKml, { compression: 'DEFLATE' });
+  onProgress?.(94, 'Packaging .kmz archive...');
+  const kmzBlob = await zip.generateAsync({ type: 'blob' });
+
+  if (kmzBlob.size > MAX_KMZ_BYTES) {
+    throw new Error(
+      `Generated KMZ (${formatBytes(kmzBlob.size)}) exceeded the 30 MB cap. Lower KMZ Detail Zoom by 1 or shrink the Area of Interest.`
+    );
+  }
+
+  const filename = `${sanitizeFileSlug(name)}.kmz`;
+  triggerFileDownload(kmzBlob, filename);
+  onProgress?.(100, `KMZ exported (${formatBytes(kmzBlob.size)}).`);
+
+  return {
+    filename,
+    sizeBytes: kmzBlob.size,
+    tileCount: totalTiles,
+    blockCount: overlays.length,
+  };
 }

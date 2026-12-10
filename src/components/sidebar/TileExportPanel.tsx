@@ -1,5 +1,6 @@
 import { Download, Frame, Globe, HardDriveDownload, SquareDashed, X } from 'lucide-react';
 import type { BaseLayerSource, BoundingBox, TileExportConfig } from '../../types/map';
+import { estimateKmzSizeBytes, MAX_KMZ_BYTES, MAX_KMZ_TILES } from '../../utils/exporters';
 import { calculateAreaSqKm, enumerateTilesForBbox, formatBytes } from '../../utils/geo';
 
 interface TileExportPanelProps {
@@ -58,10 +59,11 @@ export function TileExportPanel({
     : { totalCount: 0 };
 
   const estBytes = tileStats.totalCount * (selectedSource?.format === 'png' ? 38000 : 22000);
+  const estKmzBytes = estimateKmzSizeBytes(kmzStats.totalCount);
   const tooManyMbtiles = tileStats.totalCount > MAX_MBTILES_TILES;
   const tooManyLocalTiles = tileStats.totalCount > MAX_LOCAL_CACHE_TILES;
   const exceedsNativeZoom = config.maxZoom > nativeMaxZoom;
-  const tooManyKmzTiles = kmzStats.totalCount > 400;
+  const tooManyKmzTiles = kmzStats.totalCount > MAX_KMZ_TILES;
 
   return (
     <div className="p-4 space-y-5">
@@ -262,8 +264,12 @@ export function TileExportPanel({
       <div className="pt-4 border-t border-slate-200 space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-semibold text-slate-900">KMZ GroundOverlay Imagery</h3>
-          <span className="text-[11px] font-mono tabular-nums text-slate-500">
-            {kmzStats.totalCount} base tiles
+          <span
+            className={`text-[11px] font-mono tabular-nums ${
+              tooManyKmzTiles ? 'text-rose-600 font-semibold' : 'text-slate-500'
+            }`}
+          >
+            {kmzStats.totalCount.toLocaleString()} base tiles
           </span>
         </div>
 
@@ -284,6 +290,15 @@ export function TileExportPanel({
           />
         </div>
 
+        <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+          <span className="text-slate-500">Est. KMZ Size</span>
+          <span className={tooManyKmzTiles ? 'text-rose-600 font-semibold' : 'text-slate-900 font-medium'}>
+            {aoiBounds
+              ? `~${formatBytes(estKmzBytes)} · ${formatBytes(MAX_KMZ_BYTES)} cap`
+              : `Up to ${formatBytes(MAX_KMZ_BYTES)}`}
+          </span>
+        </div>
+
         <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
           <input
             type="checkbox"
@@ -294,11 +309,15 @@ export function TileExportPanel({
           <span>Burn visible vector &amp; contour layers onto KMZ imagery</span>
         </label>
 
-        {tooManyKmzTiles && (
+        {tooManyKmzTiles ? (
           <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
-            KMZ detail zoom exceeds 400 base tiles. Lower KMZ Detail Zoom to keep files portable for Garmin &amp; Google Earth.
+            KMZ detail zoom exceeds {MAX_KMZ_TILES.toLocaleString()} base tiles (30 MB cap). Lower KMZ Detail Zoom or shrink the area.
           </p>
-        )}
+        ) : kmzStats.totalCount > 1440 ? (
+          <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+            Adaptive JPEG compression will automatically keep the exported .kmz under 30 MB.
+          </p>
+        ) : null}
 
         <button
           type="button"
