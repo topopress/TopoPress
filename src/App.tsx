@@ -1,0 +1,1172 @@
+import { PanelLeftClose, PanelLeftOpen, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CustomSourceModal } from './components/CustomSourceModal';
+import { DxfExportModal } from './components/DxfExportModal';
+import { MapViewport } from './components/MapViewport';
+import { PrintPreviewModal } from './components/PrintPreviewModal';
+import { ContoursPanel } from './components/sidebar/ContoursPanel';
+import { LayersPanel } from './components/sidebar/LayersPanel';
+import { PrintPanel } from './components/sidebar/PrintPanel';
+import { TileExportPanel } from './components/sidebar/TileExportPanel';
+import { TopBar } from './components/TopBar';
+import type {
+  BaseLayerSource,
+  BoundingBox,
+  ContourConfig,
+  DownloadedTileSet,
+  GeoJsonFeature,
+  MapToolMode,
+  PrintLayoutConfig,
+  RasterOverlay,
+  TileExportConfig,
+  VectorLayer,
+  WorkspaceTab,
+} from './types/map';
+import { BUILTIN_BASE_LAYERS, DEFAULT_WGS84_CRS } from './types/map';
+import type { RenderedPrintSheet } from './utils/exporters';
+import {
+  downloadAndSaveTileSet,
+  exportAoiAsMbtilesJob,
+  exportKmzImagery,
+  exportPrintPdf,
+  exportPrintPng,
+  exportTileSetAsMbtiles,
+  renderPrintSheetCanvas,
+} from './utils/exporters';
+import { computeGeoJsonBounds, computePrintFrameBounds } from './utils/geo';
+import {
+  deleteCustomBaseSource,
+  deleteTileSet,
+  deleteVectorLayer,
+  listCustomBaseSources,
+  listTileSets,
+  listVectorLayers,
+  saveCustomBaseSource,
+  saveVectorLayer,
+  updateTileSetMeta,
+} from './utils/tileDb';
+import { parseVectorFile } from './utils/vectorParsers';
+
+interface ToastNotice {
+  id: number;
+  tone: 'info' | 'success' | 'error';
+  message: string;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('layers');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [customSourceModalOpen, setCustomSourceModalOpen] = useState(false);
+  const [dxfExportLayer, setDxfExportLayer] = useState<VectorLayer | null>(null);
+
+  // Base layers
+  const [customSources, setCustomSources] = useState<BaseLayerSource[]>([]);
+  const [activeBaseId, setActiveBaseId] = useState<string>('usgs-topo');
+  const [baseOpacity, setBaseOpacity] = useState<number>(1);
+
+  const allBaseSources = useMemo(
+    () => [...BUILTIN_BASE_LAYERS, ...customSources],
+    [customSources]
+  );
+
+  const activeBaseLayer = useMemo(
+    () => allBaseSources.find((s) => s.id === activeBaseId) ?? BUILTIN_BASE_LAYERS[0],
+    [allBaseSources, activeBaseId]
+  );
+
+  // Managed GeoTIFF Overlays, Offline Tiles & Custom Vector Layers
+  const [rasterOverlays, setRasterOverlays] = useState<RasterOverlay[]>([]);
+  const [isUploadingRaster, setIsUploadingRaster] = useState(false);
+  const [downloadedTileSets, setDownloadedTileSets] = useState<DownloadedTileSet[]>([]);
+  const [vectorLayers, setVectorLayers] = useState<VectorLayer[]>([]);
+
+  // Map Viewport & Interactive Tool State (Initial view focuses on entire USA)
+  const [toolMode, setToolMode] = useState<MapToolMode>('pan');
+  const [aoiBounds, setAoiBounds] = useState<BoundingBox | null>(null);
+  const [viewportInfo, setViewportInfo] = useState<{
+    center: { lat: number; lng: number };
+    zoom: number;
+    bounds: BoundingBox;
+  }>({
+    center: { lat: 39.8283, lng: -98.5795 },
+    zoom: 4,
+    bounds: { north: 49.4, south: 24.4, east: -66.9, west: -125.0 },
+  });
+  const [flyToRequest, setFlyToRequest] = useState<{
+    bounds?: BoundingBox;
+    center?: { lat: number; lng: number };
+    zoom?: number;
+    id: number;
+  } | null>(null);
+
+  // Restore saved company logo from localStorage if present
+  const savedLogo = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('topopress_company_logo');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        dataUrl?: string;
+        name?: string;
+        position?: PrintLayoutConfig['logoPosition'];
+      };
+      if (typeof parsed.dataUrl === 'string' && parsed.dataUrl.startsWith('data:image/')) {
+        return {
+          dataUrl: parsed.dataUrl,
+          name: typeof parsed.name === 'string' ? parsed.name : 'Company Logo',
+          position:
+            parsed.position === 'header-right' || parsed.position === 'map-corner'
+              ? parsed.position
+              : ('header-left' as const),
+        };
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  }, []);
+
+  // Print Layout Config
+  const [printConfig, setPrintConfig] = useState<PrintLayoutConfig>({
+    showFrame: true,
+    paperSize: 'letter',
+    orientation: 'landscape',
+    customWidth: 12,
+    customHeight: 18,
+    customUnits: 'in',
+    marginIn: 0.45,
+    scaleDenominator: 24000,
+    dpi: 150,
+    center: { lat: 39.8283, lng: -98.5795 },
+    title: 'TopoPress Map',
+    subtitle: 'Custom Scaled Topographic Sheet',
+    unitSystem: 'imperial',
+    crs: DEFAULT_WGS84_CRS,
+    showLogo: Boolean(savedLogo),
+    logoDataUrl: savedLogo?.dataUrl ?? null,
+    logoName: savedLogo?.name ?? '',
+    logoPosition: savedLogo?.position ?? 'header-left',
+    showGraticule: true,
+    showScaleBar: true,
+    showNorthArrow: true,
+    showLegend: true,
+  });
+
+  // Persist company logo preference safely in localStorage
+  useEffect(() => {
+    try {
+      if (printConfig.logoDataUrl) {
+        localStorage.setItem(
+          'topopress_company_logo',
+          JSON.stringify({
+            dataUrl: printConfig.logoDataUrl,
+            name: printConfig.logoName,
+            position: printConfig.logoPosition,
+          })
+        );
+      } else {
+        localStorage.removeItem('topopress_company_logo');
+      }
+    } catch {
+      // Ignore storage quota errors for very large logos
+    }
+  }, [printConfig.logoDataUrl, printConfig.logoName, printConfig.logoPosition]);
+
+  const [renderedSheet, setRenderedSheet] = useState<RenderedPrintSheet | null>(null);
+  const [isRenderingPrint, setIsRenderingPrint] = useState(false);
+  const [printProgressText, setPrintProgressText] = useState<string | null>(null);
+
+  // Tile Export Config & State
+  const [tileExportConfig, setTileExportConfig] = useState<TileExportConfig>({
+    sourceId: 'usgs-topo',
+    minZoom: 12,
+    maxZoom: 14,
+    packageName: 'TopoPress Map',
+    kmzBurnVectors: true,
+    kmzZoom: 14,
+    bakeRasters: true,
+  });
+  const [isExportingTiles, setIsExportingTiles] = useState(false);
+  const [exportProgressPct, setExportProgressPct] = useState(0);
+  const [exportProgressLabel, setExportProgressLabel] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  // Contour Generation Config (Defaults to USGS 3DEP 1m DEM)
+  const [contourConfig, setContourConfig] = useState<ContourConfig>({
+    source: 'usgs-3dep-1m',
+    regionMode: 'print-frame',
+    interval: 40,
+    units: 'ft',
+    indexEvery: 5,
+    gridSize: 400,
+    smoothIterations: 2,
+    color: '#9A4A22',
+    layerName: 'USGS 3DEP 1m Contours',
+  });
+  const [isGeneratingContours, setIsGeneratingContours] = useState(false);
+  const [contourError, setContourError] = useState<string | null>(null);
+  const [lastContourStats, setLastContourStats] = useState<{
+    minElevation: number;
+    maxElevation: number;
+    units: 'ft' | 'm';
+    intervalUsed: number;
+    featureCount: number;
+    indexCount: number;
+    sourceLabel: string;
+    groundResolutionMeters?: number;
+    fallbackUsed: boolean;
+  } | null>(null);
+
+  // Toast notifications
+  const [toast, setToast] = useState<ToastNotice | null>(null);
+
+  const notify = useCallback((message: string, tone: ToastNotice['tone'] = 'info') => {
+    const id = Date.now();
+    setToast({ id, tone, message });
+    setTimeout(() => {
+      setToast((curr) => (curr?.id === id ? null : curr));
+    }, 4500);
+  }, []);
+
+  // Hydrate persisted offline tiles, vector layers, custom sources, and server GeoTIFF overlays
+  useEffect(() => {
+    Promise.all([listTileSets(), listVectorLayers(), listCustomBaseSources()])
+      .then(([tileSets, vectors, custom]) => {
+        setDownloadedTileSets(tileSets);
+        setVectorLayers(vectors);
+        setCustomSources(custom);
+      })
+      .catch(() => {
+        // IndexedDB unavailable in restricted iframe contexts
+      });
+
+    fetch('/api/rasters')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((items: Omit<RasterOverlay, 'visible' | 'opacity'>[]) => {
+        if (Array.isArray(items) && items.length > 0) {
+          setRasterOverlays(items.map((item) => ({ ...item, visible: true, opacity: 1 })));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSelectBase = (id: string) => {
+    setActiveBaseId(id);
+    setTileExportConfig((prev) => ({ ...prev, sourceId: id }));
+  };
+
+  const handleAddCustomSource = async (source: BaseLayerSource) => {
+    setCustomSources((prev) => [...prev, source]);
+    setActiveBaseId(source.id);
+    setTileExportConfig((prev) => ({ ...prev, sourceId: source.id }));
+    await saveCustomBaseSource(source).catch(() => {});
+    notify(`Added custom map source "${source.name}".`, 'success');
+  };
+
+  const handleDeleteCustomSource = async (id: string) => {
+    setCustomSources((prev) => prev.filter((s) => s.id !== id));
+    if (activeBaseId === id) {
+      setActiveBaseId('usgs-topo');
+    }
+    await deleteCustomBaseSource(id).catch(() => {});
+  };
+
+  const handleZoomToBounds = useCallback((bounds: BoundingBox) => {
+    setFlyToRequest({ bounds, id: Date.now() });
+  }, []);
+
+  // --- GeoTIFF Imagery Overlay Management ---
+
+  const handleUploadGeoTiff = async (file: File) => {
+    setIsUploadingRaster(true);
+    try {
+      const res = await fetch(`/api/rasters/upload?name=${encodeURIComponent(file.name)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file,
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error((payload as { error?: string }).error || 'GeoTIFF upload failed.');
+      }
+      const overlay: RasterOverlay = {
+        ...(payload as Omit<RasterOverlay, 'visible' | 'opacity'>),
+        visible: true,
+        opacity: 1,
+      };
+      setRasterOverlays((prev) => [overlay, ...prev]);
+      handleZoomToBounds(overlay.bounds);
+      notify(
+        `Loaded GeoTIFF "${overlay.name}" (${overlay.crsCode}). It will bake into MBTiles, KMZ, and Print exports.`,
+        'success'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to upload GeoTIFF.', 'error');
+    } finally {
+      setIsUploadingRaster(false);
+    }
+  };
+
+  const handleToggleRasterVisible = (id: string) => {
+    setRasterOverlays((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, visible: !r.visible } : r))
+    );
+  };
+
+  const handleChangeRasterOpacity = (id: string, opacity: number) => {
+    setRasterOverlays((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, opacity } : r))
+    );
+  };
+
+  const handleDeleteRasterOverlay = async (id: string) => {
+    setRasterOverlays((prev) => prev.filter((r) => r.id !== id));
+    await fetch(`/api/rasters/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    notify('Removed GeoTIFF imagery overlay.', 'info');
+  };
+
+  // --- Downloaded Tile Set Management ---
+
+  const handleToggleTileSetVisible = async (id: string) => {
+    let updated: DownloadedTileSet | null = null;
+    setDownloadedTileSets((prev) =>
+      prev.map((ts) => {
+        if (ts.id !== id) return ts;
+        updated = { ...ts, visible: !ts.visible };
+        return updated;
+      })
+    );
+    if (updated) await updateTileSetMeta(updated).catch(() => {});
+  };
+
+  const handleChangeTileSetOpacity = async (id: string, opacity: number) => {
+    let updated: DownloadedTileSet | null = null;
+    setDownloadedTileSets((prev) =>
+      prev.map((ts) => {
+        if (ts.id !== id) return ts;
+        updated = { ...ts, opacity };
+        return updated;
+      })
+    );
+    if (updated) await updateTileSetMeta(updated).catch(() => {});
+  };
+
+  const handleDeleteTileSet = async (id: string) => {
+    setDownloadedTileSets((prev) => prev.filter((ts) => ts.id !== id));
+    await deleteTileSet(id).catch(() => {});
+    notify('Removed offline tile package.', 'info');
+  };
+
+  const handleExportSavedTileSetMbtiles = async (tileSet: DownloadedTileSet) => {
+    setIsExportingTiles(true);
+    setExportError(null);
+    setExportProgressPct(10);
+    setExportProgressLabel(`Exporting ${tileSet.name} to MBTiles…`);
+    try {
+      await exportTileSetAsMbtiles(tileSet, (pct, msg) => {
+        setExportProgressPct(pct);
+        setExportProgressLabel(msg);
+      });
+      notify(`Exported ${tileSet.name}.mbtiles`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'MBTiles export failed.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      setIsExportingTiles(false);
+      setExportProgressLabel(null);
+    }
+  };
+
+  const handleExportSavedTileSetKmz = async (tileSet: DownloadedTileSet) => {
+    setIsExportingTiles(true);
+    setExportError(null);
+    setExportProgressPct(10);
+    setExportProgressLabel(`Building KMZ for ${tileSet.name}…`);
+    try {
+      await exportKmzImagery({
+        name: tileSet.name,
+        bounds: tileSet.bounds,
+        zoom: tileSet.maxZoom,
+        tileSet,
+        burnRasters: tileExportConfig.bakeRasters
+          ? rasterOverlays.filter((r) => r.visible)
+          : undefined,
+        burnVectors: vectorLayers.filter((v) => v.visible),
+        onProgress: (pct, msg) => {
+          setExportProgressPct(pct);
+          setExportProgressLabel(msg);
+        },
+      });
+      notify(`Exported ${tileSet.name}.kmz`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'KMZ export failed.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      setIsExportingTiles(false);
+      setExportProgressLabel(null);
+    }
+  };
+
+  // --- Tile Area Download / MBTiles / KMZ Workflows ---
+
+  const handleCancelExport = () => {
+    exportAbortRef.current?.abort();
+  };
+
+  const handleDownloadOfflineTiles = async () => {
+    if (!aoiBounds) return;
+    const source = allBaseSources.find((s) => s.id === tileExportConfig.sourceId) ?? activeBaseLayer;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    setIsExportingTiles(true);
+    setExportError(null);
+    setExportProgressPct(2);
+    setExportProgressLabel('Starting offline tile cache…');
+
+    try {
+      const savedSet = await downloadAndSaveTileSet({
+        bounds: aoiBounds,
+        source,
+        minZoom: tileExportConfig.minZoom,
+        maxZoom: tileExportConfig.maxZoom,
+        packageName: tileExportConfig.packageName,
+        rasterOverlays: tileExportConfig.bakeRasters
+          ? rasterOverlays.filter((r) => r.visible)
+          : undefined,
+        signal: controller.signal,
+        onProgress: (done, total) => {
+          const pct = Math.round((done / Math.max(1, total)) * 100);
+          setExportProgressPct(pct);
+          setExportProgressLabel(`Cached ${done.toLocaleString()} / ${total.toLocaleString()} tiles`);
+        },
+      });
+
+      setDownloadedTileSets((prev) => [savedSet, ...prev]);
+      notify(`Cached ${savedSet.tileCount.toLocaleString()} tiles to Downloaded Tiles sidebar.`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Tile download failed.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      exportAbortRef.current = null;
+      setIsExportingTiles(false);
+      setExportProgressLabel(null);
+    }
+  };
+
+  const handleStreamExportMbtiles = async () => {
+    if (!aoiBounds) return;
+    const source = allBaseSources.find((s) => s.id === tileExportConfig.sourceId) ?? activeBaseLayer;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    setIsExportingTiles(true);
+    setExportError(null);
+    setExportProgressPct(1);
+    setExportProgressLabel('Starting MBTiles 1.3 export…');
+
+    try {
+      const result = await exportAoiAsMbtilesJob({
+        bounds: aoiBounds,
+        source,
+        minZoom: tileExportConfig.minZoom,
+        maxZoom: tileExportConfig.maxZoom,
+        packageName: tileExportConfig.packageName,
+        rasterOverlays: tileExportConfig.bakeRasters
+          ? rasterOverlays.filter((r) => r.visible)
+          : undefined,
+        signal: controller.signal,
+        onProgress: (pct, msg) => {
+          setExportProgressPct(pct);
+          setExportProgressLabel(msg);
+        },
+      });
+      notify(
+        `Exported ${result.filename} (${result.written.toLocaleString()} tiles).`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'MBTiles export failed.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      exportAbortRef.current = null;
+      setIsExportingTiles(false);
+      setExportProgressLabel(null);
+    }
+  };
+
+  const handleExportAoiKmz = async () => {
+    if (!aoiBounds) return;
+    const source = allBaseSources.find((s) => s.id === tileExportConfig.sourceId) ?? activeBaseLayer;
+    setIsExportingTiles(true);
+    setExportError(null);
+    setExportProgressPct(5);
+    setExportProgressLabel('Building KMZ imagery archive…');
+
+    try {
+      await exportKmzImagery({
+        name: tileExportConfig.packageName || `${source.name} KMZ`,
+        bounds: aoiBounds,
+        zoom: tileExportConfig.kmzZoom,
+        source,
+        burnRasters: tileExportConfig.bakeRasters
+          ? rasterOverlays.filter((r) => r.visible)
+          : undefined,
+        burnVectors: tileExportConfig.kmzBurnVectors
+          ? vectorLayers.filter((v) => v.visible)
+          : undefined,
+        onProgress: (pct, msg) => {
+          setExportProgressPct(pct);
+          setExportProgressLabel(msg);
+        },
+      });
+      notify('Exported KMZ imagery archive.', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'KMZ export failed.';
+      setExportError(msg);
+      notify(msg, 'error');
+    } finally {
+      setIsExportingTiles(false);
+      setExportProgressLabel(null);
+    }
+  };
+
+  // --- Custom Vector Layers Management ---
+
+  const handleImportVectorFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const fc = parseVectorFile(file.name, text);
+      if (fc.features.length === 0) {
+        notify('No valid geospatial features found in file.', 'error');
+        return;
+      }
+      const palette = ['#1d4ed8', '#0f766e', '#b45309', '#be123c', '#6d28d9'];
+      const color = palette[vectorLayers.length % palette.length];
+      const layer: VectorLayer = {
+        id: `vec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name.replace(/\.(geojson|json|kml|gpx)$/i, ''),
+        kind: 'imported',
+        geojson: fc,
+        visible: true,
+        color,
+        weight: 2.5,
+        opacity: 0.9,
+        createdAt: Date.now(),
+        meta: { featureCount: fc.features.length },
+      };
+      setVectorLayers((prev) => [layer, ...prev]);
+      await saveVectorLayer(layer).catch(() => {});
+      const bounds = computeGeoJsonBounds(fc);
+      if (bounds) handleZoomToBounds(bounds);
+      notify(`Imported "${layer.name}" (${fc.features.length} features).`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to parse vector file.', 'error');
+    }
+  };
+
+  const handleAddDrawnFeature = useCallback(
+    async (feature: GeoJsonFeature, kindLabel: string) => {
+      const featureId = `feat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const initialFeature: GeoJsonFeature = {
+        ...feature,
+        properties: {
+          ...(feature.properties || {}),
+          id: featureId,
+          elevationLoading: true,
+        },
+      };
+
+      const upsertDrawnFeature = (feat: GeoJsonFeature, demSource?: string) => {
+        let targetLayer: VectorLayer | null = null;
+        setVectorLayers((prev) => {
+          const existingDrawn = prev.find((l) => l.kind === 'drawn');
+          const replaceOrAppend = (list: GeoJsonFeature[]) => {
+            const idx = list.findIndex((f) => f.properties?.id === featureId);
+            if (idx >= 0) {
+              const copy = [...list];
+              copy[idx] = feat;
+              return copy;
+            }
+            return [...list, feat];
+          };
+
+          if (existingDrawn) {
+            const nextFeatures = replaceOrAppend(existingDrawn.geojson.features);
+            targetLayer = {
+              ...existingDrawn,
+              visible: true,
+              geojson: { type: 'FeatureCollection', features: nextFeatures },
+              meta: {
+                ...existingDrawn.meta,
+                source: demSource ?? existingDrawn.meta?.source ?? 'USGS 3DEP 1m DEM',
+                featureCount: nextFeatures.length,
+              },
+            };
+            return prev.map((l) => (l.id === existingDrawn.id ? targetLayer! : l));
+          }
+
+          targetLayer = {
+            id: `drawn_${Date.now()}`,
+            name: 'Custom Field Markup',
+            kind: 'drawn',
+            geojson: { type: 'FeatureCollection', features: [feat] },
+            visible: true,
+            color: '#0f766e',
+            weight: 2.5,
+            opacity: 0.95,
+            createdAt: Date.now(),
+            meta: {
+              source: demSource ?? 'USGS 3DEP 1m DEM',
+              featureCount: 1,
+            },
+          };
+          return [targetLayer, ...prev];
+        });
+
+        setTimeout(() => {
+          if (targetLayer) saveVectorLayer(targetLayer).catch(() => {});
+        }, 0);
+      };
+
+      // Insert feature immediately so drawing feels instant
+      upsertDrawnFeature(initialFeature);
+      notify(`Added ${kindLabel} — sampling USGS 3DEP 1m DEM vertex elevations…`, 'info');
+
+      // Extract vertices to sample from USGS 3DEP 1m DEM
+      const geom = feature.geometry;
+      let rawCoords: number[][] = [];
+      if (geom.type === 'Point') {
+        rawCoords = [geom.coordinates as number[]];
+      } else if (geom.type === 'LineString') {
+        rawCoords = geom.coordinates as number[][];
+      } else if (geom.type === 'Polygon') {
+        const ring = (geom.coordinates as number[][][])[0] || [];
+        // Sample unique ring vertices (exclude duplicated closing vertex, mirror it afterward)
+        rawCoords =
+          ring.length > 3 &&
+          ring[0][0] === ring[ring.length - 1][0] &&
+          ring[0][1] === ring[ring.length - 1][1]
+            ? ring.slice(0, -1)
+            : ring;
+      }
+
+      if (rawCoords.length === 0) return;
+
+      const METERS_TO_FT = 3.280839895013123;
+      // Preserve any elevations already fetched live during drawing; query 3DEP for any missing ones
+      const elevMeters: Array<number | null> = rawCoords.map((c) =>
+        c.length >= 3 && typeof c[2] === 'number' && Number.isFinite(c[2]) ? c[2] : null
+      );
+      const missingIndices: number[] = [];
+      const missingPts: Array<[number, number]> = [];
+      rawCoords.forEach((c, i) => {
+        if (elevMeters[i] === null) {
+          missingIndices.push(i);
+          missingPts.push([c[0], c[1]]);
+        }
+      });
+
+      let sourceLabel = 'USGS 3DEP 1m DEM';
+      let minResM: number | null = null;
+
+      if (missingPts.length > 0) {
+        try {
+          const res = await fetch('/api/elevation/sample', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ points: missingPts }),
+          });
+          if (res.ok) {
+            const payload = (await res.json()) as {
+              samples?: Array<{
+                elevationMeters: number | null;
+                elevationFeet: number | null;
+                resolutionMeters: number | null;
+              }>;
+              sourceLabel?: string;
+            };
+            if (payload.sourceLabel) sourceLabel = payload.sourceLabel;
+            if (Array.isArray(payload.samples)) {
+              payload.samples.forEach((s, k) => {
+                const targetIdx = missingIndices[k];
+                if (targetIdx !== undefined && s.elevationMeters !== null) {
+                  elevMeters[targetIdx] = s.elevationMeters;
+                }
+                if (s.resolutionMeters !== null && (minResM === null || s.resolutionMeters < minResM)) {
+                  minResM = s.resolutionMeters;
+                }
+              });
+            }
+          }
+        } catch {
+          // Keep any partial elevations gracefully
+        }
+      }
+
+      const to3d = (c: number[], zM: number | null): number[] =>
+        zM !== null ? [c[0], c[1], Math.round(zM * 100) / 100] : [c[0], c[1]];
+
+      const validM = elevMeters.filter((v): v is number => v !== null);
+      const elevFeet = elevMeters.map((v) =>
+        v !== null ? Math.round(v * METERS_TO_FT * 100) / 100 : null
+      );
+      const validFt = elevFeet.filter((v): v is number => v !== null);
+
+      const minM = validM.length > 0 ? Math.min(...validM) : null;
+      const maxM = validM.length > 0 ? Math.max(...validM) : null;
+      const minFt = validFt.length > 0 ? Math.min(...validFt) : null;
+      const maxFt = validFt.length > 0 ? Math.max(...validFt) : null;
+
+      let gainM = 0;
+      if (geom.type === 'LineString' && elevMeters.length >= 2) {
+        for (let i = 1; i < elevMeters.length; i++) {
+          const prev = elevMeters[i - 1];
+          const cur = elevMeters[i];
+          if (prev !== null && cur !== null && cur > prev) {
+            gainM += cur - prev;
+          }
+        }
+      }
+
+      let enrichedGeometry: GeoJsonFeature['geometry'] = geom;
+      if (geom.type === 'Point') {
+        enrichedGeometry = {
+          type: 'Point',
+          coordinates: to3d(rawCoords[0], elevMeters[0]),
+        };
+      } else if (geom.type === 'LineString') {
+        enrichedGeometry = {
+          type: 'LineString',
+          coordinates: rawCoords.map((c, i) => to3d(c, elevMeters[i])),
+        };
+      } else if (geom.type === 'Polygon') {
+        const ring3d = rawCoords.map((c, i) => to3d(c, elevMeters[i]));
+        if (ring3d.length >= 3) ring3d.push([...ring3d[0]]);
+        enrichedGeometry = {
+          type: 'Polygon',
+          coordinates: [ring3d],
+        };
+      }
+
+      const enrichedProps: Record<string, unknown> = {
+        ...(feature.properties || {}),
+        id: featureId,
+        elevationLoading: false,
+        elevationSource: sourceLabel,
+        demResolutionMeters: minResM ?? 1,
+        vertexElevationsMeters: elevMeters,
+        vertexElevationsFeet: elevFeet,
+      };
+
+      if (geom.type === 'Point' && elevMeters[0] !== null && elevFeet[0] !== null) {
+        enrichedProps.elevationMeters = elevMeters[0];
+        enrichedProps.elevationFeet = elevFeet[0];
+        enrichedProps.elevation = elevFeet[0];
+        enrichedProps.units = 'ft';
+      } else if (minM !== null && maxM !== null && minFt !== null && maxFt !== null) {
+        enrichedProps.minElevationMeters = minM;
+        enrichedProps.maxElevationMeters = maxM;
+        enrichedProps.minElevationFeet = minFt;
+        enrichedProps.maxElevationFeet = maxFt;
+        if (geom.type === 'LineString') {
+          enrichedProps.elevationGainMeters = Math.round(gainM * 10) / 10;
+          enrichedProps.elevationGainFeet = Math.round(gainM * METERS_TO_FT * 10) / 10;
+        }
+      }
+
+      upsertDrawnFeature(
+        {
+          type: 'Feature',
+          properties: enrichedProps,
+          geometry: enrichedGeometry,
+        },
+        sourceLabel
+      );
+
+      if (validM.length > 0) {
+        const useMetric = printConfig.unitSystem === 'metric';
+        if (geom.type === 'Point') {
+          const label = useMetric
+            ? `${elevMeters[0]!.toFixed(1)} m`
+            : `${elevFeet[0]!.toLocaleString(undefined, { maximumFractionDigits: 1 })} ft`;
+          notify(`Waypoint added · ${label} (${sourceLabel})`, 'success');
+        } else {
+          const rangeLabel = useMetric
+            ? `${minM!.toFixed(1)} – ${maxM!.toFixed(1)} m`
+            : `${Math.round(minFt!).toLocaleString()} – ${Math.round(maxFt!).toLocaleString()} ft`;
+          notify(
+            `${kindLabel} added · ${validM.length} vertices sampled from ${sourceLabel} (${rangeLabel})`,
+            'success'
+          );
+        }
+      } else {
+        notify(`Added ${kindLabel} (outside USGS 3DEP DEM coverage).`, 'info');
+      }
+    },
+    [notify, printConfig.unitSystem]
+  );
+
+  const handleToggleVectorVisible = async (id: string) => {
+    let updated: VectorLayer | null = null;
+    setVectorLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== id) return l;
+        updated = { ...l, visible: !l.visible };
+        return updated;
+      })
+    );
+    if (updated) await saveVectorLayer(updated).catch(() => {});
+  };
+
+  const handleUpdateVectorStyle = async (
+    id: string,
+    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity'>>
+  ) => {
+    let updated: VectorLayer | null = null;
+    setVectorLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== id) return l;
+        updated = { ...l, ...patch };
+        return updated;
+      })
+    );
+    if (updated) await saveVectorLayer(updated).catch(() => {});
+  };
+
+  const handleDeleteVectorLayer = async (id: string) => {
+    setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+    await deleteVectorLayer(id).catch(() => {});
+    notify('Deleted vector layer.', 'info');
+  };
+
+  // --- USGS 3DEP 1m DEM Contour Generation ---
+
+  const contourTargetBounds = useMemo((): BoundingBox | null => {
+    if (contourConfig.regionMode === 'aoi') return aoiBounds;
+    if (contourConfig.regionMode === 'print-frame') return computePrintFrameBounds(printConfig);
+    return viewportInfo.bounds;
+  }, [contourConfig.regionMode, aoiBounds, printConfig, viewportInfo.bounds]);
+
+  const handleGenerateContours = async () => {
+    if (!contourTargetBounds) return;
+    setIsGeneratingContours(true);
+    setContourError(null);
+
+    try {
+      const response = await fetch('/api/elevation/contours', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          north: contourTargetBounds.north,
+          south: contourTargetBounds.south,
+          east: contourTargetBounds.east,
+          west: contourTargetBounds.west,
+          interval: contourConfig.interval,
+          units: contourConfig.units,
+          source: contourConfig.source,
+          gridSize: contourConfig.gridSize,
+          indexEvery: contourConfig.indexEvery,
+          smoothIterations: contourConfig.smoothIterations,
+        }),
+      });
+
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error || 'Contour generation failed.');
+      }
+
+      const { geojson, stats } = payload;
+      setLastContourStats(stats);
+
+      if (!geojson?.features || geojson.features.length === 0) {
+        setContourError('Terrain relief in this extent is smaller than the chosen contour interval.');
+        return;
+      }
+
+      const newLayer: VectorLayer = {
+        id: `contours_${Date.now()}`,
+        name:
+          contourConfig.layerName.trim() ||
+          `3DEP Contours (${stats.intervalUsed} ${stats.units})`,
+        kind: 'contours',
+        geojson,
+        visible: true,
+        color: contourConfig.color,
+        weight: 1.4,
+        opacity: 0.9,
+        showLabels: true,
+        createdAt: Date.now(),
+        meta: {
+          source: stats.sourceLabel,
+          interval: stats.intervalUsed,
+          units: stats.units,
+          minElevation: stats.minElevation,
+          maxElevation: stats.maxElevation,
+          featureCount: stats.featureCount,
+        },
+      };
+
+      setVectorLayers((prev) => [newLayer, ...prev]);
+      await saveVectorLayer(newLayer).catch(() => {});
+      notify(
+        `Generated ${stats.featureCount} contour lines from ${stats.sourceLabel}.`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch USGS 3DEP elevation data.';
+      setContourError(msg);
+      notify(msg, 'error');
+    } finally {
+      setIsGeneratingContours(false);
+    }
+  };
+
+  // --- Print Sheet Rendering & Export ---
+
+  const runPrintRender = async (action: 'preview' | 'pdf' | 'png') => {
+    setIsRenderingPrint(true);
+    setPrintProgressText('Preparing cartographic sheet…');
+    try {
+      const sheet = await renderPrintSheetCanvas({
+        config: printConfig,
+        baseLayer: activeBaseLayer,
+        baseOpacity,
+        rasterOverlays,
+        vectorLayers,
+        onProgress: (_pct, msg) => setPrintProgressText(msg),
+      });
+
+      if (action === 'preview') {
+        setRenderedSheet(sheet);
+      } else if (action === 'pdf') {
+        await exportPrintPdf(sheet, printConfig.title || 'topopress_map');
+        notify('Exported true-scale PDF map sheet.', 'success');
+      } else {
+        await exportPrintPng(sheet, printConfig.title || 'topopress_map');
+        notify('Exported high-resolution PNG map sheet.', 'success');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to render print sheet.', 'error');
+    } finally {
+      setIsRenderingPrint(false);
+      setPrintProgressText(null);
+    }
+  };
+
+  const sidebarTitle: Record<WorkspaceTab, string> = {
+    layers: 'Layers & Offline Data',
+    print: 'Print Layout & Scaling',
+    export: 'Tile & Imagery Export',
+    contours: 'USGS 3DEP 1m Contours',
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+      <TopBar
+        activeTab={activeTab}
+        onTabChange={(tab) => {
+          setActiveTab(tab);
+          setSidebarOpen(true);
+        }}
+        onOpenPrintPreview={() => runPrintRender('preview')}
+        isRenderingPrint={isRenderingPrint}
+      />
+
+      <div className="flex-1 flex min-h-0 relative">
+        {/* Left Precision Management Sidebar */}
+        {sidebarOpen ? (
+          <aside className="w-[348px] max-w-[88vw] shrink-0 bg-white border-r border-slate-200 flex flex-col min-h-0 z-20">
+            <div className="h-11 px-4 border-b border-slate-200 flex items-center justify-between shrink-0 bg-slate-50/70">
+              <h1 className="text-xs font-semibold tracking-tight text-slate-900">
+                {sidebarTitle[activeTab]}
+              </h1>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                aria-label="Collapse sidebar"
+                title="Collapse sidebar"
+                className="p-1 text-slate-400 hover:text-slate-700 rounded transition-colors cursor-pointer"
+              >
+                <PanelLeftClose className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto sidebar-scroll">
+              {activeTab === 'layers' && (
+                <LayersPanel
+                  baseSources={allBaseSources}
+                  activeBaseId={activeBaseLayer.id}
+                  onSelectBase={handleSelectBase}
+                  baseOpacity={baseOpacity}
+                  onChangeBaseOpacity={setBaseOpacity}
+                  onOpenCustomSourceModal={() => setCustomSourceModalOpen(true)}
+                  onDeleteCustomSource={handleDeleteCustomSource}
+                  rasterOverlays={rasterOverlays}
+                  isUploadingRaster={isUploadingRaster}
+                  onUploadGeoTiff={handleUploadGeoTiff}
+                  onToggleRasterVisible={handleToggleRasterVisible}
+                  onChangeRasterOpacity={handleChangeRasterOpacity}
+                  onDeleteRasterOverlay={handleDeleteRasterOverlay}
+                  downloadedTileSets={downloadedTileSets}
+                  onToggleTileSetVisible={handleToggleTileSetVisible}
+                  onChangeTileSetOpacity={handleChangeTileSetOpacity}
+                  onDeleteTileSet={handleDeleteTileSet}
+                  onExportTileSetMbtiles={handleExportSavedTileSetMbtiles}
+                  onExportTileSetKmz={handleExportSavedTileSetKmz}
+                  vectorLayers={vectorLayers}
+                  onImportVectorFile={handleImportVectorFile}
+                  onToggleVectorVisible={handleToggleVectorVisible}
+                  onUpdateVectorStyle={handleUpdateVectorStyle}
+                  onDeleteVectorLayer={handleDeleteVectorLayer}
+                  onExportVectorDxf={(layer) => setDxfExportLayer(layer)}
+                  onZoomToBounds={handleZoomToBounds}
+                  onNavigateTab={(tab) => setActiveTab(tab)}
+                  onStartDrawMode={(mode) => setToolMode(mode)}
+                  busyLabel={exportProgressLabel}
+                />
+              )}
+
+              {activeTab === 'print' && (
+                <PrintPanel
+                  config={printConfig}
+                  onChange={(patch) => setPrintConfig((prev) => ({ ...prev, ...patch }))}
+                  viewportCenter={viewportInfo.center}
+                  aoiBounds={aoiBounds}
+                  onPreviewSheet={() => runPrintRender('preview')}
+                  onDirectExportPdf={() => runPrintRender('pdf')}
+                  onDirectExportPng={() => runPrintRender('png')}
+                  onZoomToPrintFrame={() => handleZoomToBounds(computePrintFrameBounds(printConfig))}
+                  isRendering={isRenderingPrint}
+                  progressText={printProgressText}
+                />
+              )}
+
+              {activeTab === 'export' && (
+                <TileExportPanel
+                  baseSources={allBaseSources}
+                  config={tileExportConfig}
+                  onChange={(patch) => setTileExportConfig((prev) => ({ ...prev, ...patch }))}
+                  aoiBounds={aoiBounds}
+                  onSetAoiBounds={setAoiBounds}
+                  onStartDrawAoi={() => setToolMode('select-aoi')}
+                  onUsePrintFrameAsAoi={() => {
+                    setAoiBounds(computePrintFrameBounds(printConfig));
+                  }}
+                  onUseViewportAsAoi={() => {
+                    setAoiBounds(viewportInfo.bounds);
+                  }}
+                  onDownloadOfflineOnly={handleDownloadOfflineTiles}
+                  onDownloadAndExportMbtiles={handleStreamExportMbtiles}
+                  onExportKmz={handleExportAoiKmz}
+                  onCancelExport={handleCancelExport}
+                  visibleRasterCount={rasterOverlays.filter((r) => r.visible).length}
+                  isBusy={isExportingTiles}
+                  progressPct={exportProgressPct}
+                  progressLabel={exportProgressLabel}
+                  errorMsg={exportError}
+                />
+              )}
+
+              {activeTab === 'contours' && (
+                <ContoursPanel
+                  config={contourConfig}
+                  onChange={(patch) => setContourConfig((prev) => ({ ...prev, ...patch }))}
+                  targetBounds={contourTargetBounds}
+                  hasAoi={Boolean(aoiBounds)}
+                  onStartDrawAoi={() => {
+                    setContourConfig((prev) => ({ ...prev, regionMode: 'aoi' }));
+                    setToolMode('select-aoi');
+                  }}
+                  onGenerate={handleGenerateContours}
+                  isGenerating={isGeneratingContours}
+                  lastStats={lastContourStats}
+                  errorMsg={contourError}
+                  hasContourLayer={vectorLayers.some((l) => l.kind === 'contours')}
+                  onExportLatestDxf={() => {
+                    const latest = vectorLayers.find((l) => l.kind === 'contours');
+                    if (latest) setDxfExportLayer(latest);
+                  }}
+                />
+              )}
+            </div>
+          </aside>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            aria-label="Open sidebar"
+            title="Open sidebar"
+            className="absolute top-3.5 left-3.5 z-[450] bg-white border border-slate-300 rounded-md p-2 shadow-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <PanelLeftOpen className="w-4 h-4" />
+          </button>
+        )}
+
+        {/* Main Interactive Cartographic Map Canvas */}
+        <MapViewport
+          baseLayer={activeBaseLayer}
+          baseOpacity={baseOpacity}
+          rasterOverlays={rasterOverlays}
+          downloadedTileSets={downloadedTileSets}
+          vectorLayers={vectorLayers}
+          printConfig={printConfig}
+          onUpdatePrintCenter={(center) => setPrintConfig((prev) => ({ ...prev, center }))}
+          aoiBounds={aoiBounds}
+          onUpdateAoiBounds={(bounds) => setAoiBounds(bounds)}
+          toolMode={toolMode}
+          onChangeToolMode={setToolMode}
+          onViewportChange={setViewportInfo}
+          onAddDrawnFeature={handleAddDrawnFeature}
+          flyToRequest={flyToRequest}
+        />
+
+        {/* Quiet Toast Notification */}
+        {toast && (
+          <div
+            role="status"
+            className={`fixed bottom-5 right-5 z-[900] max-w-sm px-3.5 py-2.5 rounded-md border shadow-md flex items-center gap-3 text-xs font-medium ${
+              toast.tone === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : toast.tone === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-slate-900 border-slate-800 text-white'
+            }`}
+          >
+            <span className="flex-1">{toast.message}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss notification"
+              className="opacity-70 hover:opacity-100 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <PrintPreviewModal
+        sheet={renderedSheet}
+        config={printConfig}
+        onClose={() => setRenderedSheet(null)}
+      />
+
+      <CustomSourceModal
+        open={customSourceModalOpen}
+        onClose={() => setCustomSourceModalOpen(false)}
+        onAddSource={handleAddCustomSource}
+      />
+
+      <DxfExportModal
+        layer={dxfExportLayer}
+        onClose={() => setDxfExportLayer(null)}
+        onExportSuccess={(msg) => notify(msg, 'success')}
+      />
+    </div>
+  );
+}

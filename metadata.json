@@ -1,0 +1,6 @@
+{
+  "name": "TopoPress",
+  "description": "Precision cartographic print studio, MBTiles and KMZ area exporter, USGS 3DEP 1m DEM contour generator, and offline tile and vector layer manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

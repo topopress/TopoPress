@@ -1,0 +1,348 @@
+import { Download, Frame, Globe, HardDriveDownload, SquareDashed, X } from 'lucide-react';
+import type { BaseLayerSource, BoundingBox, TileExportConfig } from '../../types/map';
+import { calculateAreaSqKm, enumerateTilesForBbox, formatBytes } from '../../utils/geo';
+
+interface TileExportPanelProps {
+  baseSources: BaseLayerSource[];
+  config: TileExportConfig;
+  onChange: (patch: Partial<TileExportConfig>) => void;
+  aoiBounds: BoundingBox | null;
+  onSetAoiBounds: (bounds: BoundingBox | null) => void;
+  onStartDrawAoi: () => void;
+  onUsePrintFrameAsAoi: () => void;
+  onUseViewportAsAoi: () => void;
+  onDownloadOfflineOnly: () => void;
+  onDownloadAndExportMbtiles: () => void;
+  onExportKmz: () => void;
+  onCancelExport?: () => void;
+  visibleRasterCount: number;
+  isBusy: boolean;
+  progressPct: number;
+  progressLabel: string | null;
+  errorMsg: string | null;
+}
+
+const MAX_MBTILES_ZOOM = 20;
+const MAX_MBTILES_TILES = 50000;
+const MAX_LOCAL_CACHE_TILES = 5000;
+
+export function TileExportPanel({
+  baseSources,
+  config,
+  onChange,
+  aoiBounds,
+  onSetAoiBounds,
+  onStartDrawAoi,
+  onUsePrintFrameAsAoi,
+  onUseViewportAsAoi,
+  onDownloadOfflineOnly,
+  onDownloadAndExportMbtiles,
+  onExportKmz,
+  onCancelExport,
+  visibleRasterCount,
+  isBusy,
+  progressPct,
+  progressLabel,
+  errorMsg,
+}: TileExportPanelProps) {
+  const selectedSource = baseSources.find((s) => s.id === config.sourceId) ?? baseSources[0];
+  const nativeMaxZoom = selectedSource?.maxZoom ?? 18;
+  const maxAllowedZoom = MAX_MBTILES_ZOOM;
+
+  const tileStats = aoiBounds
+    ? enumerateTilesForBbox(aoiBounds, config.minZoom, config.maxZoom, 1)
+    : { totalCount: 0 };
+
+  const kmzStats = aoiBounds
+    ? enumerateTilesForBbox(aoiBounds, config.kmzZoom, config.kmzZoom, 1)
+    : { totalCount: 0 };
+
+  const estBytes = tileStats.totalCount * (selectedSource?.format === 'png' ? 38000 : 22000);
+  const tooManyMbtiles = tileStats.totalCount > MAX_MBTILES_TILES;
+  const tooManyLocalTiles = tileStats.totalCount > MAX_LOCAL_CACHE_TILES;
+  const exceedsNativeZoom = config.maxZoom > nativeMaxZoom;
+  const tooManyKmzTiles = kmzStats.totalCount > 400;
+
+  return (
+    <div className="p-4 space-y-5">
+      {/* Area of Interest Selection */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xs font-semibold text-slate-900">Area of Interest (AOI)</h2>
+          {aoiBounds && (
+            <button
+              type="button"
+              onClick={() => onSetAoiBounds(null)}
+              className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-600 cursor-pointer"
+            >
+              <X className="w-3 h-3" /> Clear
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onStartDrawAoi}
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+        >
+          <SquareDashed className="w-4 h-4" />
+          Draw Selection Box on Map
+        </button>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onUsePrintFrameAsAoi}
+            className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+          >
+            <Frame className="w-3.5 h-3.5" />
+            Use Print Frame
+          </button>
+          <button
+            type="button"
+            onClick={onUseViewportAsAoi}
+            className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Current View
+          </button>
+        </div>
+
+        {aoiBounds ? (
+          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 font-mono tabular-nums text-[11px] text-slate-600">
+            <div className="flex justify-between">
+              <span>N {aoiBounds.north.toFixed(5)}°</span>
+              <span>S {aoiBounds.south.toFixed(5)}°</span>
+            </div>
+            <div className="flex justify-between">
+              <span>W {aoiBounds.west.toFixed(5)}°</span>
+              <span>E {aoiBounds.east.toFixed(5)}°</span>
+            </div>
+            <div className="pt-1 border-t border-slate-200 flex justify-between text-slate-800 font-medium">
+              <span>Selected Area</span>
+              <span>{calculateAreaSqKm(aoiBounds).toFixed(2)} km²</span>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">
+            Draw a bounding box or snap to the print frame to calculate tiles for MBTiles and KMZ export.
+          </p>
+        )}
+      </div>
+
+      {/* Source & Package Name */}
+      <div className="pt-4 border-t border-slate-200 space-y-3">
+        <div>
+          <label className="block text-xs font-semibold text-slate-900 mb-1.5">Map Data Source</label>
+          <select
+            value={config.sourceId}
+            onChange={(e) => onChange({ sourceId: e.target.value })}
+            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+          >
+            {baseSources.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name} ({s.provider})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">Package Name</label>
+          <input
+            type="text"
+            value={config.packageName}
+            onChange={(e) => onChange({ packageName: e.target.value })}
+            placeholder="e.g. TopoPress Map"
+            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+          />
+        </div>
+
+        {visibleRasterCount > 0 && (
+          <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={config.bakeRasters}
+              onChange={(e) => onChange({ bakeRasters: e.target.checked })}
+              className="mt-0.5 accent-blue-700 cursor-pointer"
+            />
+            <span>
+              Bake {visibleRasterCount} visible GeoTIFF overlay{visibleRasterCount > 1 ? 's' : ''} into MBTiles &amp; KMZ exports
+            </span>
+          </label>
+        )}
+      </div>
+
+      {/* MBTiles Zoom Range */}
+      <div className="pt-4 border-t border-slate-200 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-slate-900">MBTiles &amp; Offline Cache</h3>
+          <span className="text-xs font-mono tabular-nums text-slate-600">
+            z{config.minZoom} – z{config.maxZoom}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[11px] text-slate-500 mb-1">Min Zoom</label>
+            <input
+              type="number"
+              min={1}
+              max={Math.min(config.maxZoom, maxAllowedZoom)}
+              value={config.minZoom}
+              onChange={(e) => {
+                const v = Math.max(1, Math.min(maxAllowedZoom, Number(e.target.value)));
+                onChange({ minZoom: v, maxZoom: Math.max(v, config.maxZoom) });
+              }}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-500 mb-1">Max Zoom</label>
+            <input
+              type="number"
+              min={config.minZoom}
+              max={maxAllowedZoom}
+              value={config.maxZoom}
+              onChange={(e) => {
+                const v = Math.max(config.minZoom, Math.min(maxAllowedZoom, Number(e.target.value)));
+                onChange({ maxZoom: v });
+              }}
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between text-xs font-mono tabular-nums">
+          <span className="text-slate-500">Tile Estimate</span>
+          <span className={tooManyMbtiles ? 'text-rose-600 font-semibold' : 'text-slate-900 font-medium'}>
+            {tileStats.totalCount.toLocaleString()} tiles · ~{formatBytes(estBytes)}
+          </span>
+        </div>
+
+        {exceedsNativeZoom && (
+          <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+            {selectedSource?.name} natively serves up to z{nativeMaxZoom}; tiles above z{nativeMaxZoom} will be included where available.
+          </p>
+        )}
+
+        {tooManyMbtiles ? (
+          <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+            MBTiles export limit is {MAX_MBTILES_TILES.toLocaleString()} tiles. Reduce Max Zoom or select a smaller area.
+          </p>
+        ) : tooManyLocalTiles ? (
+          <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+            Local browser cache supports up to {MAX_LOCAL_CACHE_TILES.toLocaleString()} tiles. Use Export .mbtiles for up to {MAX_MBTILES_TILES.toLocaleString()} tiles.
+          </p>
+        ) : null}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            disabled={!aoiBounds || tooManyLocalTiles || isBusy}
+            onClick={onDownloadOfflineOnly}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+          >
+            <HardDriveDownload className="w-3.5 h-3.5" />
+            Cache Locally
+          </button>
+          <button
+            type="button"
+            disabled={!aoiBounds || tooManyMbtiles || isBusy}
+            onClick={onDownloadAndExportMbtiles}
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export .mbtiles
+          </button>
+        </div>
+      </div>
+
+      {/* KMZ Imagery Export */}
+      <div className="pt-4 border-t border-slate-200 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-slate-900">KMZ GroundOverlay Imagery</h3>
+          <span className="text-[11px] font-mono tabular-nums text-slate-500">
+            {kmzStats.totalCount} base tiles
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor="kmz-zoom" className="text-xs text-slate-600">
+            KMZ Detail Zoom
+          </label>
+          <input
+            id="kmz-zoom"
+            type="number"
+            min={1}
+            max={maxAllowedZoom}
+            value={config.kmzZoom}
+            onChange={(e) =>
+              onChange({ kmzZoom: Math.max(1, Math.min(maxAllowedZoom, Number(e.target.value))) })
+            }
+            className="w-20 px-2.5 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+          />
+        </div>
+
+        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={config.kmzBurnVectors}
+            onChange={(e) => onChange({ kmzBurnVectors: e.target.checked })}
+            className="accent-blue-700 cursor-pointer"
+          />
+          <span>Burn visible vector &amp; contour layers onto KMZ imagery</span>
+        </label>
+
+        {tooManyKmzTiles && (
+          <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+            KMZ detail zoom exceeds 400 base tiles. Lower KMZ Detail Zoom to keep files portable for Garmin &amp; Google Earth.
+          </p>
+        )}
+
+        <button
+          type="button"
+          disabled={!aoiBounds || tooManyKmzTiles || isBusy}
+          onClick={onExportKmz}
+          className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Export .kmz Imagery
+        </button>
+      </div>
+
+      {/* Live Progress / Error */}
+      {progressLabel && (
+        <div className="space-y-1.5 pt-2">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600">
+            <span className="truncate">{progressLabel}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span>{progressPct}%</span>
+              {isBusy && onCancelExport && (
+                <button
+                  type="button"
+                  onClick={onCancelExport}
+                  className="text-rose-600 hover:text-rose-800 font-sans font-medium underline cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-blue-700 transition-all duration-150"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="px-3 py-2 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-md">
+          {errorMsg}
+        </div>
+      )}
+    </div>
+  );
+}

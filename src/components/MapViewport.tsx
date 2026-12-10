@@ -1,0 +1,1124 @@
+import L from 'leaflet';
+import {
+  Check,
+  Compass,
+  Frame,
+  MapPin,
+  Minus,
+  MousePointer2,
+  Pentagon,
+  Plus,
+  Search,
+  Spline,
+  SquareDashed,
+  X,
+} from 'lucide-react';
+import proj4 from 'proj4';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  BaseLayerSource,
+  BoundingBox,
+  DownloadedTileSet,
+  GeoJsonFeature,
+  MapToolMode,
+  PrintLayoutConfig,
+  RasterOverlay,
+  VectorLayer,
+} from '../types/map';
+import { US_SURVEY_FEET_PER_METER } from '../utils/dxfExporter';
+import {
+  buildLeafletTileTemplate,
+  computePrintFrameBounds,
+  formatCoord,
+  zoomToApproxScale,
+} from '../utils/geo';
+import { getTileBlob } from '../utils/tileDb';
+import { formatVerbalScale } from './sidebar/PrintPanel';
+
+interface MapViewportProps {
+  baseLayer: BaseLayerSource;
+  baseOpacity: number;
+  rasterOverlays: RasterOverlay[];
+  downloadedTileSets: DownloadedTileSet[];
+  vectorLayers: VectorLayer[];
+  printConfig: PrintLayoutConfig;
+  onUpdatePrintCenter: (center: { lat: number; lng: number }) => void;
+  aoiBounds: BoundingBox | null;
+  onUpdateAoiBounds: (bounds: BoundingBox | null) => void;
+  toolMode: MapToolMode;
+  onChangeToolMode: (mode: MapToolMode) => void;
+  onViewportChange: (info: {
+    center: { lat: number; lng: number };
+    zoom: number;
+    bounds: BoundingBox;
+  }) => void;
+  onAddDrawnFeature: (feature: GeoJsonFeature, kindLabel: string) => void;
+  flyToRequest: { bounds?: BoundingBox; center?: { lat: number; lng: number }; zoom?: number; id: number } | null;
+}
+
+interface SearchResult {
+  name: string;
+  lat: number;
+  lng: number;
+  bbox?: BoundingBox;
+}
+
+const USA_BOUNDS: L.LatLngBoundsExpression = [
+  [24.4, -125.0],
+  [49.4, -66.9],
+];
+const USA_CENTER: [number, number] = [39.8283, -98.5795];
+
+const PRESET_LOCATIONS = [
+  { name: 'United States (Full View)', lat: 39.8283, lng: -98.5795, zoom: 4 },
+  { name: 'Yosemite Valley, CA', lat: 37.7459, lng: -119.5332, zoom: 14 },
+  { name: 'Boulder Flatirons, CO', lat: 39.9889, lng: -105.2932, zoom: 14 },
+  { name: 'Mount Rainier, WA', lat: 46.7865, lng: -121.7353, zoom: 13 },
+];
+
+// Custom Leaflet GridLayer reading offline tile blobs straight from IndexedDB
+class IndexedDBTileLayer extends L.GridLayer {
+  private setId: string;
+  private tileMinZ: number;
+  private tileMaxZ: number;
+
+  constructor(setId: string, minZ: number, maxZ: number, options?: L.GridLayerOptions) {
+    super(options);
+    this.setId = setId;
+    this.tileMinZ = minZ;
+    this.tileMaxZ = maxZ;
+  }
+
+  override createTile(coords: L.Coords, done: L.DoneCallback): HTMLElement {
+    const img = document.createElement('img');
+    img.width = 256;
+    img.height = 256;
+    img.alt = '';
+    img.style.visibility = 'hidden';
+
+    if (coords.z < this.tileMinZ || coords.z > this.tileMaxZ) {
+      done(undefined, img);
+      return img;
+    }
+
+    getTileBlob(this.setId, coords.z, coords.x, coords.y)
+      .then((blob) => {
+        if (!blob) {
+          done(undefined, img);
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+          img.style.visibility = 'visible';
+          URL.revokeObjectURL(url);
+          done(undefined, img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          done(undefined, img);
+        };
+        img.src = url;
+      })
+      .catch(() => {
+        done(undefined, img);
+      });
+
+    return img;
+  }
+}
+
+export function MapViewport({
+  baseLayer,
+  baseOpacity,
+  rasterOverlays,
+  downloadedTileSets,
+  vectorLayers,
+  printConfig,
+  onUpdatePrintCenter,
+  aoiBounds,
+  onUpdateAoiBounds,
+  toolMode,
+  onChangeToolMode,
+  onViewportChange,
+  onAddDrawnFeature,
+  flyToRequest,
+}: MapViewportProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const baseLayerRef = useRef<L.TileLayer | null>(null);
+  const rasterLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
+  const offlineLayersRef = useRef<Map<string, L.GridLayer>>(new Map());
+  const vectorGroupRef = useRef<L.LayerGroup | null>(null);
+  const printGroupRef = useRef<L.LayerGroup | null>(null);
+  const aoiGroupRef = useRef<L.LayerGroup | null>(null);
+  const draftGroupRef = useRef<L.LayerGroup | null>(null);
+
+  const [cursorCoords, setCursorCoords] = useState<{ lat: number; lng: number }>({
+    lat: 39.8283,
+    lng: -98.5795,
+  });
+  const [mapZoom, setMapZoom] = useState<number>(4);
+  // Each draft vertex is [lng, lat, optionalElevationMetersFrom3DEP]
+  const [draftPoints, setDraftPoints] = useState<Array<[number, number, number?]>>([]);
+  const draftPointsRef = useRef<Array<[number, number, number?]>>([]);
+  const draftSessionRef = useRef(0);
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Refs for latest callbacks inside Leaflet listeners
+  const toolModeRef = useRef(toolMode);
+  toolModeRef.current = toolMode;
+  const onUpdateAoiRef = useRef(onUpdateAoiBounds);
+  onUpdateAoiRef.current = onUpdateAoiBounds;
+  const onChangeToolRef = useRef(onChangeToolMode);
+  onChangeToolRef.current = onChangeToolMode;
+  const onAddDrawnRef = useRef(onAddDrawnFeature);
+  onAddDrawnRef.current = onAddDrawnFeature;
+  const onViewportRef = useRef(onViewportChange);
+  onViewportRef.current = onViewportChange;
+  const onUpdatePrintCenterRef = useRef(onUpdatePrintCenter);
+  onUpdatePrintCenterRef.current = onUpdatePrintCenter;
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: USA_CENTER,
+      zoom: 4,
+      minZoom: 2,
+      maxZoom: 23,
+      zoomControl: false,
+      attributionControl: true,
+    });
+    map.fitBounds(USA_BOUNDS, { padding: [24, 24] });
+
+    map.attributionControl.setPrefix('');
+    vectorGroupRef.current = L.layerGroup().addTo(map);
+    aoiGroupRef.current = L.layerGroup().addTo(map);
+    printGroupRef.current = L.layerGroup().addTo(map);
+    draftGroupRef.current = L.layerGroup().addTo(map);
+
+    const emitViewport = () => {
+      const c = map.getCenter();
+      const b = map.getBounds();
+      const z = map.getZoom();
+      setMapZoom(z);
+      onViewportRef.current({
+        center: { lat: c.lat, lng: c.lng },
+        zoom: z,
+        bounds: {
+          north: b.getNorth(),
+          south: b.getSouth(),
+          east: b.getEast(),
+          west: b.getWest(),
+        },
+      });
+    };
+
+    map.on('moveend zoomend', emitViewport);
+    map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      setCursorCoords({ lat: e.latlng.lat, lng: e.latlng.lng });
+    });
+
+    // AOI rectangle drag interaction
+    let dragStart: L.LatLng | null = null;
+    let tempRect: L.Rectangle | null = null;
+
+    map.on('mousedown', (e: L.LeafletMouseEvent) => {
+      if (toolModeRef.current !== 'select-aoi') return;
+      map.dragging.disable();
+      dragStart = e.latlng;
+      if (tempRect) {
+        tempRect.remove();
+        tempRect = null;
+      }
+      tempRect = L.rectangle(L.latLngBounds(dragStart, dragStart), {
+        color: '#1d4ed8',
+        weight: 2,
+        dashArray: '6 4',
+        fillColor: '#2563eb',
+        fillOpacity: 0.14,
+      }).addTo(map);
+    });
+
+    map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      if (!dragStart || !tempRect) return;
+      tempRect.setBounds(L.latLngBounds(dragStart, e.latlng));
+    });
+
+    const finishAoiDrag = (endLatLng: L.LatLng) => {
+      if (!dragStart) return;
+      const b = L.latLngBounds(dragStart, endLatLng);
+      dragStart = null;
+      if (tempRect) {
+        tempRect.remove();
+        tempRect = null;
+      }
+      map.dragging.enable();
+      const latSpan = Math.abs(b.getNorth() - b.getSouth());
+      const lngSpan = Math.abs(b.getEast() - b.getWest());
+      if (latSpan > 0.0002 && lngSpan > 0.0002) {
+        onUpdateAoiRef.current({
+          north: b.getNorth(),
+          south: b.getSouth(),
+          east: b.getEast(),
+          west: b.getWest(),
+        });
+        onChangeToolRef.current('pan');
+      }
+    };
+
+    map.on('mouseup', (e: L.LeafletMouseEvent) => {
+      if (dragStart) finishAoiDrag(e.latlng);
+    });
+
+    // Click handler for vector drawing modes
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const mode = toolModeRef.current;
+      if (mode === 'draw-marker') {
+        const pt: [number, number] = [
+          Math.round(e.latlng.lng * 1e6) / 1e6,
+          Math.round(e.latlng.lat * 1e6) / 1e6,
+        ];
+        onAddDrawnRef.current(
+          {
+            type: 'Feature',
+            properties: {
+              name: `Waypoint (${formatCoord(e.latlng.lat, 'lat')}, ${formatCoord(e.latlng.lng, 'lng')})`,
+            },
+            geometry: { type: 'Point', coordinates: pt },
+          },
+          'Waypoint'
+        );
+        onChangeToolRef.current('pan');
+      } else if (mode === 'draw-line' || mode === 'draw-polygon') {
+        const pt: [number, number, number?] = [
+          Math.round(e.latlng.lng * 1e6) / 1e6,
+          Math.round(e.latlng.lat * 1e6) / 1e6,
+        ];
+        const vertexIdx = draftPointsRef.current.length;
+        const sessionId = draftSessionRef.current;
+        const next = [...draftPointsRef.current, pt];
+        draftPointsRef.current = next;
+        setDraftPoints(next);
+
+        // Non-blocking USGS 3DEP 1m DEM elevation fetch for this vertex
+        fetch('/api/elevation/sample', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ points: [[pt[0], pt[1]]] }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then(
+            (
+              data: {
+                samples?: Array<{ elevationMeters: number | null }>;
+              } | null
+            ) => {
+              if (draftSessionRef.current !== sessionId) return;
+              const elevM = data?.samples?.[0]?.elevationMeters;
+              if (typeof elevM !== 'number' || !Number.isFinite(elevM)) return;
+              const cur = draftPointsRef.current;
+              if (vertexIdx >= cur.length) return;
+              const updated = cur.map((p, idx) =>
+                idx === vertexIdx ? ([p[0], p[1], elevM] as [number, number, number?]) : p
+              );
+              draftPointsRef.current = updated;
+              setDraftPoints(updated);
+            }
+          )
+          .catch(() => {});
+      }
+    });
+
+    mapRef.current = map;
+    emitViewport();
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Clear draft geometry if mode switches away from line/polygon
+  useEffect(() => {
+    if (toolMode !== 'draw-line' && toolMode !== 'draw-polygon') {
+      draftSessionRef.current++;
+      draftPointsRef.current = [];
+      setDraftPoints([]);
+    }
+    const map = mapRef.current;
+    if (!map) return;
+    if (toolMode === 'select-aoi') {
+      map.dragging.disable();
+    } else {
+      map.dragging.enable();
+    }
+  }, [toolMode]);
+
+  // Render draft drawing geometry with live 3DEP 1m vertex elevation tooltips
+  useEffect(() => {
+    const group = draftGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (draftPoints.length === 0) return;
+
+    const METERS_TO_FT = 3.280839895013123;
+    const isMetric = printConfig.unitSystem === 'metric';
+    const latLngs = draftPoints.map(([lng, lat]) => [lat, lng] as [number, number]);
+    if (toolMode === 'draw-polygon' && latLngs.length >= 3) {
+      L.polygon(latLngs, {
+        color: '#0f766e',
+        weight: 2,
+        dashArray: '5 4',
+        fillColor: '#14b8a6',
+        fillOpacity: 0.18,
+      }).addTo(group);
+    } else if (latLngs.length >= 2) {
+      L.polyline(latLngs, {
+        color: '#0f766e',
+        weight: 2.5,
+        dashArray: '5 4',
+      }).addTo(group);
+    }
+
+    draftPoints.forEach((pt, idx) => {
+      const marker = L.circleMarker([pt[1], pt[0]], {
+        radius: 4.5,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: '#0f766e',
+        fillOpacity: 1,
+      }).addTo(group);
+      const zText =
+        typeof pt[2] === 'number'
+          ? isMetric
+            ? `${pt[2].toFixed(1)} m`
+            : `${(pt[2] * METERS_TO_FT).toLocaleString(undefined, { maximumFractionDigits: 1 })} ft`
+          : 'sampling 3DEP…';
+      marker.bindTooltip(`V${idx + 1}: ${zText}`, {
+        direction: 'top',
+        offset: [0, -6],
+        className: 'contour-label-tooltip',
+      });
+    });
+  }, [draftPoints, toolMode, printConfig.unitSystem]);
+
+  const finishDrawing = () => {
+    const pts = draftPointsRef.current.map((p) =>
+      typeof p[2] === 'number' ? [p[0], p[1], p[2]] : [p[0], p[1]]
+    );
+    if (toolMode === 'draw-line' && pts.length >= 2) {
+      onAddDrawnFeature(
+        {
+          type: 'Feature',
+          properties: { name: `Track (${pts.length} vertices)` },
+          geometry: { type: 'LineString', coordinates: pts },
+        },
+        'Polyline'
+      );
+    } else if (toolMode === 'draw-polygon' && pts.length >= 3) {
+      const closed = [...pts, [...pts[0]]];
+      onAddDrawnFeature(
+        {
+          type: 'Feature',
+          properties: { name: `Polygon (${pts.length} vertices)` },
+          geometry: { type: 'Polygon', coordinates: [closed] },
+        },
+        'Polygon'
+      );
+    }
+    draftSessionRef.current++;
+    draftPointsRef.current = [];
+    setDraftPoints([]);
+    onChangeToolMode('pan');
+  };
+
+  // Sync Base Tile Layer
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (baseLayerRef.current) {
+      baseLayerRef.current.remove();
+      baseLayerRef.current = null;
+    }
+
+    const template = buildLeafletTileTemplate(baseLayer);
+    const tileLayer = L.tileLayer(template, {
+      maxNativeZoom: baseLayer.maxZoom,
+      maxZoom: 23,
+      minZoom: baseLayer.minZoom,
+      attribution: baseLayer.attribution,
+      opacity: baseOpacity,
+    });
+    tileLayer.addTo(map);
+    tileLayer.bringToBack();
+    baseLayerRef.current = tileLayer;
+  }, [baseLayer]);
+
+  useEffect(() => {
+    if (baseLayerRef.current) {
+      baseLayerRef.current.setOpacity(baseOpacity);
+    }
+  }, [baseOpacity]);
+
+  // Sync Uploaded GeoTIFF Imagery Overlays
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const existing = rasterLayersRef.current;
+    const wantedIds = new Set(rasterOverlays.filter((r) => r.visible).map((r) => r.id));
+
+    for (const [id, layer] of existing.entries()) {
+      if (!wantedIds.has(id)) {
+        layer.remove();
+        existing.delete(id);
+      }
+    }
+
+    for (const raster of rasterOverlays) {
+      if (!raster.visible) continue;
+      let layer = existing.get(raster.id);
+      if (!layer) {
+        layer = L.tileLayer(
+          `/api/rasters/${encodeURIComponent(raster.id)}/tiles/{z}/{x}/{y}.png`,
+          {
+            opacity: raster.opacity,
+            zIndex: 25,
+            minZoom: 1,
+            maxNativeZoom: 20,
+            maxZoom: 23,
+            bounds: L.latLngBounds(
+              [raster.bounds.south, raster.bounds.west],
+              [raster.bounds.north, raster.bounds.east]
+            ),
+          }
+        );
+        layer.addTo(map);
+        existing.set(raster.id, layer);
+      } else {
+        layer.setOpacity(raster.opacity);
+      }
+    }
+  }, [rasterOverlays]);
+
+  // Sync Offline Downloaded Tile Sets rendered straight from IndexedDB
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const existing = offlineLayersRef.current;
+    const wantedIds = new Set(downloadedTileSets.filter((s) => s.visible).map((s) => s.id));
+
+    for (const [id, layer] of existing.entries()) {
+      if (!wantedIds.has(id)) {
+        layer.remove();
+        existing.delete(id);
+      }
+    }
+
+    for (const ts of downloadedTileSets) {
+      if (!ts.visible) continue;
+      let layer = existing.get(ts.id);
+      if (!layer) {
+        layer = new IndexedDBTileLayer(ts.id, ts.minZoom, ts.maxZoom, {
+          opacity: ts.opacity,
+          zIndex: 20,
+          maxNativeZoom: ts.maxZoom,
+          maxZoom: 23,
+          bounds: L.latLngBounds(
+            [ts.bounds.south, ts.bounds.west],
+            [ts.bounds.north, ts.bounds.east]
+          ),
+        });
+        layer.addTo(map);
+        existing.set(ts.id, layer);
+      } else {
+        layer.setOpacity(ts.opacity);
+      }
+    }
+  }, [downloadedTileSets]);
+
+  // Sync Custom Vector & Contour Layers
+  useEffect(() => {
+    const group = vectorGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    for (const layer of vectorLayers) {
+      if (!layer.visible) continue;
+      const geoLayer = L.geoJSON(layer.geojson as unknown as GeoJSON.GeoJsonObject, {
+        style: (feature) => {
+          const props = (feature?.properties || {}) as Record<string, unknown>;
+          const isIndex = Boolean(props.isIndex);
+          if (layer.kind === 'contours') {
+            return {
+              color: layer.color,
+              weight: isIndex ? Math.max(1.8, layer.weight * 1.7) : Math.max(0.8, layer.weight * 0.8),
+              opacity: isIndex ? Math.min(1, layer.opacity) : layer.opacity * 0.72,
+            };
+          }
+          return {
+            color: layer.color,
+            weight: layer.weight,
+            opacity: layer.opacity,
+            fillColor: layer.color,
+            fillOpacity: layer.opacity * 0.18,
+          };
+        },
+        pointToLayer: (_feature, latlng) =>
+          L.circleMarker(latlng, {
+            radius: 5.5,
+            color: '#ffffff',
+            weight: 2,
+            fillColor: layer.color,
+            fillOpacity: layer.opacity,
+          }),
+        onEachFeature: (feature, leafletLayer) => {
+          const props = (feature.properties || {}) as Record<string, unknown>;
+          const isMetric = printConfig.unitSystem === 'metric';
+          const METERS_TO_FT = 3.280839895013123;
+          const fmtElev = (m: number) =>
+            isMetric
+              ? `${m.toFixed(1)} m`
+              : `${(m * METERS_TO_FT).toLocaleString(undefined, { maximumFractionDigits: 1 })} ft`;
+
+          if (layer.kind === 'contours' && props.elevation !== undefined) {
+            const label = `${props.elevation} ${props.units || 'ft'}${props.isIndex ? ' (Index)' : ''}`;
+            leafletLayer.bindTooltip(label, {
+              sticky: true,
+              direction: 'top',
+              className: 'contour-label-tooltip',
+            });
+          } else if (props.name || props.elevationMeters !== undefined || Array.isArray(props.vertexElevationsMeters)) {
+            const container = document.createElement('div');
+            container.className = 'text-xs space-y-1 min-w-[180px]';
+
+            if (props.name) {
+              const title = document.createElement('div');
+              title.className = 'font-semibold text-slate-900';
+              title.textContent = String(props.name);
+              container.appendChild(title);
+            }
+
+            if (props.elevationLoading) {
+              const loadingEl = document.createElement('div');
+              loadingEl.className = 'text-[11px] font-mono text-blue-700';
+              loadingEl.textContent = 'Sampling USGS 3DEP 1m DEM…';
+              container.appendChild(loadingEl);
+            } else if (typeof props.elevationMeters === 'number') {
+              const elevRow = document.createElement('div');
+              elevRow.className = 'text-[11px] font-mono text-slate-800';
+              const m = props.elevationMeters;
+              const ft = typeof props.elevationFeet === 'number' ? props.elevationFeet : m * METERS_TO_FT;
+              elevRow.textContent = isMetric
+                ? `Elevation: ${m.toFixed(2)} m (${ft.toLocaleString(undefined, { maximumFractionDigits: 1 })} ft)`
+                : `Elevation: ${ft.toLocaleString(undefined, { maximumFractionDigits: 1 })} ft (${m.toFixed(2)} m)`;
+              container.appendChild(elevRow);
+            } else if (Array.isArray(props.vertexElevationsMeters)) {
+              const vals = props.vertexElevationsMeters as Array<number | null>;
+              const valid = vals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+              if (valid.length > 0) {
+                const summary = document.createElement('div');
+                summary.className = 'text-[11px] font-mono text-slate-800';
+                const minV = Math.min(...valid);
+                const maxV = Math.max(...valid);
+                summary.textContent = `Elev: ${fmtElev(minV)} – ${fmtElev(maxV)}`;
+                if (typeof props.elevationGainMeters === 'number' && props.elevationGainMeters > 0) {
+                  summary.textContent += ` · +${fmtElev(props.elevationGainMeters)}`;
+                }
+                container.appendChild(summary);
+
+                const listBox = document.createElement('div');
+                listBox.className =
+                  'max-h-28 overflow-y-auto border-t border-slate-200 pt-1 mt-1 space-y-0.5 font-mono text-[10px] text-slate-600';
+                vals.forEach((v, idx) => {
+                  const row = document.createElement('div');
+                  row.textContent = `V${idx + 1}: ${typeof v === 'number' ? fmtElev(v) : 'No DEM data'}`;
+                  listBox.appendChild(row);
+                });
+                container.appendChild(listBox);
+              }
+            }
+
+            if (props.elevationSource && !props.elevationLoading) {
+              const src = document.createElement('div');
+              src.className = 'text-[10px] text-slate-500';
+              src.textContent = `Source: ${String(props.elevationSource)}`;
+              container.appendChild(src);
+            }
+
+            if (props.description) {
+              const desc = document.createElement('div');
+              desc.className = 'text-slate-600 mt-0.5';
+              desc.textContent = String(props.description);
+              container.appendChild(desc);
+            }
+            leafletLayer.bindPopup(container);
+          }
+        },
+      });
+      geoLayer.addTo(group);
+    }
+  }, [vectorLayers, printConfig.unitSystem]);
+
+  // Sync AOI Selection Overlay
+  useEffect(() => {
+    const group = aoiGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!aoiBounds) return;
+
+    const rect = L.rectangle(
+      [
+        [aoiBounds.south, aoiBounds.west],
+        [aoiBounds.north, aoiBounds.east],
+      ],
+      {
+        color: '#1d4ed8',
+        weight: 2,
+        dashArray: '6 4',
+        fillColor: '#2563eb',
+        fillOpacity: 0.1,
+      }
+    );
+    rect.addTo(group);
+  }, [aoiBounds]);
+
+  // Sync Draggable Print Frame Overlay
+  useEffect(() => {
+    const group = printGroupRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!printConfig.showFrame) return;
+
+    const bounds = computePrintFrameBounds(printConfig);
+    const rect = L.rectangle(
+      [
+        [bounds.south, bounds.west],
+        [bounds.north, bounds.east],
+      ],
+      {
+        color: '#0f172a',
+        weight: 2,
+        fillColor: '#0f172a',
+        fillOpacity: 0.04,
+      }
+    );
+    rect.addTo(group);
+
+    // Center drag handle for Print Frame
+    const handleIcon = L.divIcon({
+      className: '',
+      html: `<div style="width:26px;height:26px;border-radius:9999px;background:#0f172a;color:#ffffff;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(15,23,42,0.35);display:flex;align-items:center;justify-content:center;cursor:grab;font-size:11px;font-weight:700;">✛</div>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+
+    const handle = L.marker([printConfig.center.lat, printConfig.center.lng], {
+      icon: handleIcon,
+      draggable: true,
+    });
+
+    const verbal = formatVerbalScale(printConfig.scaleDenominator, printConfig.unitSystem);
+    handle.bindTooltip(
+      `Print Sheet · 1:${printConfig.scaleDenominator.toLocaleString()} (${verbal}) · ${printConfig.crs.code}`,
+      {
+        direction: 'top',
+        offset: [0, -14],
+        className: 'print-frame-label',
+      }
+    );
+
+    handle.on('drag', (e: L.LeafletEvent) => {
+      const pos = (e.target as L.Marker).getLatLng();
+      const previewBounds = computePrintFrameBounds({
+        ...printConfig,
+        center: { lat: pos.lat, lng: pos.lng },
+      });
+      rect.setBounds([
+        [previewBounds.south, previewBounds.west],
+        [previewBounds.north, previewBounds.east],
+      ]);
+    });
+
+    handle.on('dragend', (e: L.LeafletEvent) => {
+      const pos = (e.target as L.Marker).getLatLng();
+      onUpdatePrintCenterRef.current({ lat: pos.lat, lng: pos.lng });
+    });
+
+    handle.addTo(group);
+  }, [printConfig]);
+
+  // Handle external fly-to / fit-bounds requests
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !flyToRequest) return;
+    if (flyToRequest.bounds) {
+      map.fitBounds(
+        [
+          [flyToRequest.bounds.south, flyToRequest.bounds.west],
+          [flyToRequest.bounds.north, flyToRequest.bounds.east],
+        ],
+        { padding: [48, 48], maxZoom: 20 }
+      );
+    } else if (flyToRequest.center) {
+      map.setView([flyToRequest.center.lat, flyToRequest.center.lng], flyToRequest.zoom ?? map.getZoom());
+    }
+  }, [flyToRequest]);
+
+  // Handle location search or direct "lat, lng" jump
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return;
+
+    // Direct lat,lng detection
+    const coordMatch = trimmed.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (coordMatch) {
+      const lat = Number(coordMatch[1]);
+      const lng = Number(coordMatch[2]);
+      if (lat >= -85 && lat <= 85 && lng >= -180 && lng <= 180) {
+        mapRef.current?.setView([lat, lng], 14);
+        setSearchOpen(false);
+        return;
+      }
+    }
+
+    setIsSearching(true);
+    setSearchOpen(true);
+    try {
+      const res = await fetch(`/api/geocode?q=${encodeURIComponent(trimmed)}`);
+      if (res.ok) {
+        const data = (await res.json()) as SearchResult[];
+        setSearchResults(data);
+      } else {
+        setSearchResults([]);
+      }
+    } catch {
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const selectSearchResult = (item: SearchResult) => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (item.bbox) {
+      map.fitBounds(
+        [
+          [item.bbox.south, item.bbox.west],
+          [item.bbox.north, item.bbox.east],
+        ],
+        { maxZoom: 14 }
+      );
+    } else {
+      map.setView([item.lat, item.lng], 14);
+    }
+    setSearchOpen(false);
+    setSearchResults([]);
+  };
+
+  const approxScale = zoomToApproxScale(mapZoom, cursorCoords.lat);
+  const isCrosshair = toolMode !== 'pan';
+
+  const cursorProjectedLabel = useMemo(() => {
+    if (printConfig.crs.isGeographic) return null;
+    try {
+      const conv = proj4('EPSG:4326', printConfig.crs.proj4Meters);
+      const [rx, ry] = conv.forward([cursorCoords.lng, cursorCoords.lat]);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+      const scale = printConfig.unitSystem === 'imperial' ? US_SURVEY_FEET_PER_METER : 1;
+      const unit = printConfig.unitSystem === 'imperial' ? 'ftUS' : 'm';
+      return `${printConfig.crs.code} E ${Math.round(rx * scale).toLocaleString()} N ${Math.round(
+        ry * scale
+      ).toLocaleString()} ${unit}`;
+    } catch {
+      return null;
+    }
+  }, [cursorCoords.lat, cursorCoords.lng, printConfig.crs, printConfig.unitSystem]);
+
+  const lastDraftElevLabel = useMemo(() => {
+    for (let i = draftPoints.length - 1; i >= 0; i--) {
+      const zM = draftPoints[i][2];
+      if (typeof zM === 'number' && Number.isFinite(zM)) {
+        return printConfig.unitSystem === 'metric'
+          ? `V${i + 1}: ${zM.toFixed(1)} m (3DEP 1m)`
+          : `V${i + 1}: ${(zM * 3.280839895013123).toLocaleString(undefined, {
+              maximumFractionDigits: 1,
+            })} ft (3DEP 1m)`;
+      }
+    }
+    return null;
+  }, [draftPoints, printConfig.unitSystem]);
+
+  return (
+    <div
+      className={`relative flex-1 h-full min-w-0 bg-slate-200 overflow-hidden ${
+        isCrosshair ? 'mode-crosshair' : ''
+      }`}
+    >
+      <div ref={containerRef} className="w-full h-full z-0" />
+
+      {/* Top-Left Floating Location Search & Tool Strip */}
+      <div className="absolute top-3.5 left-3.5 z-[400] flex flex-col gap-2 max-w-[calc(100%-28px)]">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Search Input */}
+          <div className="relative">
+            <form
+              onSubmit={handleSearch}
+              className="flex items-center bg-white border border-slate-300 rounded-md shadow-xs overflow-hidden"
+            >
+              <Search className="w-3.5 h-3.5 text-slate-400 ml-2.5 shrink-0" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onFocus={() => setSearchOpen(true)}
+                placeholder="Search place or lat, lng"
+                className="w-52 sm:w-60 px-2 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchResults([]);
+                  }}
+                  aria-label="Clear search"
+                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </form>
+
+            {searchOpen && (searchResults.length > 0 || isSearching || !searchQuery.trim()) && (
+              <div className="absolute top-full left-0 mt-1 w-72 bg-white border border-slate-200 rounded-md shadow-md overflow-hidden z-50">
+                {isSearching ? (
+                  <div className="px-3 py-2.5 text-xs text-slate-500">Searching coordinates…</div>
+                ) : searchResults.length > 0 ? (
+                  <ul className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                    {searchResults.map((item, idx) => (
+                      <li key={idx}>
+                        <button
+                          type="button"
+                          onClick={() => selectSearchResult(item)}
+                          className="w-full text-left px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                        >
+                          <div className="font-medium text-slate-900 truncate">{item.name}</div>
+                          <div className="font-mono text-[11px] text-slate-400 tabular-nums mt-0.5">
+                            {formatCoord(item.lat, 'lat')} · {formatCoord(item.lng, 'lng')}
+                          </div>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="py-1.5">
+                    <div className="px-3 py-1 text-[11px] font-medium text-slate-400">
+                      Quick US 3DEP 1m Presets
+                    </div>
+                    {PRESET_LOCATIONS.map((loc) => (
+                      <button
+                        key={loc.name}
+                        type="button"
+                        onClick={() => {
+                          mapRef.current?.setView([loc.lat, loc.lng], loc.zoom);
+                          setSearchOpen(false);
+                        }}
+                        className="w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                      >
+                        <span>{loc.name}</span>
+                        <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                          {loc.lat.toFixed(2)}, {loc.lng.toFixed(2)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Interactive Map Tool Strip */}
+          <div className="flex items-center bg-white border border-slate-300 rounded-md shadow-xs p-0.5 gap-0.5">
+            {(
+              [
+                { id: 'pan', label: 'Pan', icon: MousePointer2 },
+                { id: 'select-aoi', label: 'Select Area', icon: SquareDashed },
+                { id: 'draw-marker', label: 'Point', icon: MapPin },
+                { id: 'draw-line', label: 'Line', icon: Spline },
+                { id: 'draw-polygon', label: 'Polygon', icon: Pentagon },
+              ] as const
+            ).map((tool) => {
+              const Icon = tool.icon;
+              const active = toolMode === tool.id;
+              return (
+                <button
+                  key={tool.id}
+                  type="button"
+                  onClick={() => onChangeToolMode(tool.id)}
+                  title={tool.label}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">{tool.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Active Mode Prompt Bar */}
+        {toolMode === 'select-aoi' && (
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>Click and drag on the map to define an Area of Interest</span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="text-slate-300 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {(toolMode === 'draw-line' || toolMode === 'draw-polygon') && (
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>
+              Click to add vertices ({draftPoints.length} placed)
+              {lastDraftElevLabel && (
+                <span className="ml-2 font-mono text-emerald-300">· {lastDraftElevLabel}</span>
+              )}
+            </span>
+            {((toolMode === 'draw-line' && draftPoints.length >= 2) ||
+              (toolMode === 'draw-polygon' && draftPoints.length >= 3)) && (
+              <button
+                type="button"
+                onClick={finishDrawing}
+                className="inline-flex items-center gap-1 px-2 py-0.5 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded cursor-pointer"
+              >
+                <Check className="w-3 h-3" /> Finish
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                draftSessionRef.current++;
+                draftPointsRef.current = [];
+                setDraftPoints([]);
+                onChangeToolMode('pan');
+              }}
+              className="text-slate-300 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {toolMode === 'draw-marker' && (
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>Click anywhere on the map to place a waypoint (samples USGS 3DEP 1m DEM)</span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="text-slate-300 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom-Left Live Coordinate & Scale Telemetry HUD */}
+      <div className="absolute bottom-3.5 left-3.5 z-[400] bg-white/95 border border-slate-300 rounded-md px-3 py-1.5 shadow-xs flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700 font-mono tabular-nums max-w-[calc(100%-70px)]">
+        <span>
+          {formatCoord(cursorCoords.lat, 'lat')}, {formatCoord(cursorCoords.lng, 'lng')}
+        </span>
+        {cursorProjectedLabel && (
+          <>
+            <span className="text-slate-300" aria-hidden="true">
+              |
+            </span>
+            <span className="text-blue-800">{cursorProjectedLabel}</span>
+          </>
+        )}
+        <span className="text-slate-300" aria-hidden="true">
+          |
+        </span>
+        <span>
+          Zoom {mapZoom}
+          {mapZoom > baseLayer.maxZoom && (
+            <span className="text-slate-400"> (overzoom)</span>
+          )}
+        </span>
+        <span className="text-slate-300" aria-hidden="true">
+          |
+        </span>
+        <span>~1:{approxScale.toLocaleString()}</span>
+      </div>
+
+      {/* Bottom-Right Map Navigation Controls */}
+      <div className="absolute bottom-8 right-3.5 z-[400] flex flex-col gap-1.5">
+        <div className="flex flex-col bg-white border border-slate-300 rounded-md shadow-xs overflow-hidden divide-y divide-slate-200">
+          <button
+            type="button"
+            onClick={() => mapRef.current?.zoomIn()}
+            aria-label="Zoom in"
+            title="Zoom in"
+            className="w-9 h-9 flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => mapRef.current?.zoomOut()}
+            aria-label="Zoom out"
+            title="Zoom out"
+            className="w-9 h-9 flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            const c = mapRef.current?.getCenter();
+            if (c) onUpdatePrintCenter({ lat: c.lat, lng: c.lng });
+          }}
+          aria-label="Center print frame on view"
+          title="Center print frame here"
+          className="w-9 h-9 bg-white border border-slate-300 rounded-md shadow-xs flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+        >
+          <Frame className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            mapRef.current?.fitBounds(USA_BOUNDS, { padding: [24, 24] });
+          }}
+          aria-label="Reset view to United States"
+          title="Reset view to United States"
+          className="w-9 h-9 bg-white border border-slate-300 rounded-md shadow-xs flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+        >
+          <Compass className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  );
+}

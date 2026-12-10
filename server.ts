@@ -1,0 +1,1039 @@
+import express from 'express';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
+import initSqlJs from 'sql.js';
+import {
+  generateContours,
+  sampleVertexElevations,
+  type ElevationSourceId,
+} from './server/contours.ts';
+import {
+  compositeOverlaysOnTile,
+  deleteRasterOverlay,
+  ingestGeoTiffBuffer,
+  listRasterOverlays,
+  renderRasterTilePng,
+  type OverlayBakeSpec,
+} from './server/geotiffStore.ts';
+import {
+  cancelJob,
+  getJob,
+  MAX_MBTILES_ZOOM,
+  startMbtilesJob,
+} from './server/mbtilesJobs.ts';
+import { getAllNadCoordinateSystems } from './server/nadCrs.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(express.json({ limit: '50mb' }));
+
+// Convert XYZ tile coordinates to Bing VirtualEarth quadkey
+function tileToQuadkey(x: number, y: number, z: number): string {
+  let quadkey = '';
+  for (let i = z; i > 0; i--) {
+    let digit = 0;
+    const mask = 1 << (i - 1);
+    if ((x & mask) !== 0) digit += 1;
+    if ((y & mask) !== 0) digit += 2;
+    quadkey += digit.toString();
+  }
+  return quadkey;
+}
+
+// Small bounded LRU cache for proxied tiles so panning, printing, and exports are snappy
+interface CachedTile {
+  buffer: Buffer;
+  contentType: string;
+  ts: number;
+}
+const MAX_CACHE_ENTRIES = 450;
+const tileCache = new Map<string, CachedTile>();
+
+function getCachedTile(key: string): CachedTile | undefined {
+  const entry = tileCache.get(key);
+  if (!entry) return undefined;
+  // Refresh LRU order
+  tileCache.delete(key);
+  tileCache.set(key, entry);
+  return entry;
+}
+
+function setCachedTile(key: string, entry: CachedTile): void {
+  if (tileCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = tileCache.keys().next().value;
+    if (oldestKey) tileCache.delete(oldestKey);
+  }
+  tileCache.set(key, entry);
+}
+
+// Strict SSRF IP check for user-supplied custom tile servers
+function isPrivateOrBlockedIp(ip: string): boolean {
+  if (!net.isIP(ip)) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 10) return true;
+    if (parts[0] === 127) return true;
+    if (parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    if (parts[0] >= 224) return true;
+    return false;
+  }
+  const normalized = ip.toLowerCase();
+  if (
+    normalized === '::1' ||
+    normalized === '::' ||
+    normalized.startsWith('fe80:') ||
+    normalized.startsWith('fc') ||
+    normalized.startsWith('fd') ||
+    normalized.startsWith('::ffff:127.') ||
+    normalized.startsWith('::ffff:10.') ||
+    normalized.startsWith('::ffff:192.168.') ||
+    normalized.startsWith('::ffff:169.254.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function validatePublicHttpsUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS tile URLs are permitted.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Blocked local hostname.');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrBlockedIp(host)) {
+      throw new Error('Blocked private IP address.');
+    }
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true });
+  if (records.length === 0) {
+    throw new Error('Hostname could not be resolved.');
+  }
+  for (const rec of records) {
+    if (isPrivateOrBlockedIp(rec.address)) {
+      throw new Error('Resolved IP address is private or restricted.');
+    }
+  }
+  return parsed;
+}
+
+function buildAllowlistedTileUrl(source: string, z: number, x: number, y: number): string | null {
+  const shard4 = (x + y) % 4;
+  const shard3 = ['a', 'b', 'c'][(x + y) % 3];
+  switch (source) {
+    case 'google-imagery':
+      return `https://mt${shard4}.google.com/vt/lyrs=s&x=${x}&y=${y}&z=${z}`;
+    case 'bing-aerial': {
+      const qk = tileToQuadkey(x, y, z);
+      return `https://ecn.t${shard4}.tiles.virtualearth.net/tiles/a${qk}.jpeg?g=14123`;
+    }
+    case 'bing-hybrid': {
+      const qk = tileToQuadkey(x, y, z);
+      return `https://ecn.t${shard4}.tiles.virtualearth.net/tiles/h${qk}.jpeg?g=14123`;
+    }
+    case 'usgs-topo':
+      return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-scanned-quads':
+      return `https://services.arcgisonline.com/arcgis/rest/services/USA_Topo_Maps/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-imagery-topo':
+      // USGS retired USGSImageryTopo on Nov 16, 2026; use active USGSImageryOnly as base
+      // (composited with USGS hydrography, roads, and place labels in fetchUsgsImageryTopoTile)
+      return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
+    case 'opentopomap':
+      return `https://${shard3}.tile.opentopomap.org/${z}/${x}/${y}.png`;
+    default:
+      return null;
+  }
+}
+
+const TILE_FETCH_HEADERS = {
+  'User-Agent': 'TopoPress/1.0 (+https://topopress.app; Cartographic Print Tool)',
+  Accept: 'image/webp,image/png,image/jpeg,image/*;q=0.8',
+};
+
+async function fetchImageBufferOrNull(url: string, signal: AbortSignal): Promise<Buffer | null> {
+  try {
+    const res = await fetch(url, { signal, headers: TILE_FETCH_HEADERS });
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.startsWith('image/')) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length >= 64 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reconstructs USGS Imagery Topo by compositing active USGS National Map orthoimagery
+ * (USGSImageryOnly) with transparent USGS hydrography (USGSHydroCached) and reference
+ * transportation / boundary / place label tiles.
+ */
+async function fetchUsgsImageryTopoTile(
+  z: number,
+  x: number,
+  y: number,
+  signal: AbortSignal
+): Promise<{ status: 'ok'; buffer: Buffer; contentType: string } | { status: 'not-found' } | { status: 'error'; code: number }> {
+  const baseUrl = `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
+  const overlayUrls = [
+    `https://basemap.nationalmap.gov/arcgis/rest/services/USGSHydroCached/MapServer/tile/${z}/${y}/${x}`,
+    `https://services.arcgisonline.com/arcgis/rest/services/Reference/World_Transportation/MapServer/tile/${z}/${y}/${x}`,
+    `https://services.arcgisonline.com/arcgis/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/${z}/${y}/${x}`,
+  ];
+
+  const [baseRes, ...overlayBufs] = await Promise.all([
+    fetch(baseUrl, { signal, headers: TILE_FETCH_HEADERS }),
+    ...overlayUrls.map((u) => fetchImageBufferOrNull(u, signal)),
+  ]);
+
+  if (baseRes.status === 404 || baseRes.status === 204) {
+    return { status: 'not-found' };
+  }
+  if (!baseRes.ok) {
+    return { status: 'error', code: baseRes.status };
+  }
+  const baseCt = (baseRes.headers.get('content-type') || 'image/jpeg').toLowerCase();
+  if (!baseCt.startsWith('image/')) {
+    return { status: 'not-found' };
+  }
+  const baseBuf = Buffer.from(await baseRes.arrayBuffer());
+  if (baseBuf.length < 64) {
+    return { status: 'not-found' };
+  }
+
+  const validOverlays = overlayBufs.filter((b): b is Buffer => b !== null);
+  if (validOverlays.length === 0) {
+    return { status: 'ok', buffer: baseBuf, contentType: baseCt };
+  }
+
+  try {
+    const composited = await sharp(baseBuf)
+      .resize(256, 256)
+      .composite(validOverlays.map((input) => ({ input, blend: 'over' as const })))
+      .jpeg({ quality: 88 })
+      .toBuffer();
+    return { status: 'ok', buffer: composited, contentType: 'image/jpeg' };
+  } catch {
+    return { status: 'ok', buffer: baseBuf, contentType: baseCt };
+  }
+}
+
+// 1x1 transparent PNG fallback when a tile is out-of-bounds (404)
+const TRANSPARENT_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+// Built-in allowlisted tile proxy (ensures CORS-clean canvas compositing for printing, MBTiles, and KMZ)
+app.get('/api/tiles/:source/:z/:x/:y', async (req, res) => {
+  const { source } = req.params;
+  const z = Number.parseInt(req.params.z, 10);
+  const x = Number.parseInt(req.params.x, 10);
+  const y = Number.parseInt(req.params.y, 10);
+
+  if (
+    !Number.isInteger(z) ||
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    z < 0 ||
+    z > 20 ||
+    x < 0 ||
+    y < 0 ||
+    x >= 2 ** z ||
+    y >= 2 ** z
+  ) {
+    res.status(400).json({ error: 'Invalid tile coordinates.' });
+    return;
+  }
+
+  const upstreamUrl = buildAllowlistedTileUrl(source, z, x, y);
+  if (!upstreamUrl) {
+    res.status(400).json({ error: 'Unsupported tile source.' });
+    return;
+  }
+
+  const cacheKey = `${source}/${z}/${x}/${y}`;
+  const cached = getCachedTile(cacheKey);
+  if (cached) {
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(cached.buffer);
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    if (source === 'usgs-imagery-topo') {
+      const result = await fetchUsgsImageryTopoTile(z, x, y, controller.signal);
+      if (result.status === 'not-found') {
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(TRANSPARENT_PNG);
+        return;
+      }
+      if (result.status === 'error') {
+        res.status(502).json({ error: `Upstream tile server returned ${result.code}` });
+        return;
+      }
+      setCachedTile(cacheKey, { buffer: result.buffer, contentType: result.contentType, ts: Date.now() });
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(result.buffer);
+      return;
+    }
+
+    const upstream = await fetch(upstreamUrl, {
+      signal: controller.signal,
+      headers: TILE_FETCH_HEADERS,
+    });
+    if (upstream.status === 404 || upstream.status === 204) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(TRANSPARENT_PNG);
+      return;
+    }
+    if (!upstream.ok) {
+      res.status(502).json({ error: `Upstream tile server returned ${upstream.status}` });
+      return;
+    }
+    const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    setCachedTile(cacheKey, { buffer, contentType, ts: Date.now() });
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buffer);
+  } catch {
+    res.status(504).json({ error: 'Tile fetch timed out or failed.' });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+// Custom HTTPS XYZ/TMS tile proxy with strict SSRF protection
+app.get('/api/tiles/custom', async (req, res) => {
+  const template = typeof req.query.template === 'string' ? req.query.template : '';
+  const z = Number.parseInt(String(req.query.z ?? ''), 10);
+  const x = Number.parseInt(String(req.query.x ?? ''), 10);
+  const y = Number.parseInt(String(req.query.y ?? ''), 10);
+
+  if (
+    !template ||
+    template.length > 500 ||
+    !Number.isInteger(z) ||
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    z < 0 ||
+    z > 20 ||
+    x < 0 ||
+    y < 0 ||
+    x >= 2 ** z ||
+    y >= 2 ** z
+  ) {
+    res.status(400).json({ error: 'Invalid custom tile parameters.' });
+    return;
+  }
+
+  const tmsY = (1 << z) - 1 - y;
+  const resolved = template
+    .replaceAll('{z}', String(z))
+    .replaceAll('{x}', String(x))
+    .replaceAll('{y}', String(y))
+    .replaceAll('{-y}', String(tmsY))
+    .replaceAll('{s}', ['a', 'b', 'c'][(x + y) % 3]);
+
+  try {
+    const safeUrl = await validatePublicHttpsUrl(resolved);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const upstream = await fetch(safeUrl.toString(), {
+        signal: controller.signal,
+        redirect: 'error',
+        headers: {
+          'User-Agent': 'TopoPress/1.0 (Cartographic Print Tool)',
+          Accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8',
+        },
+      });
+      if (!upstream.ok) {
+        res.status(upstream.status === 404 ? 404 : 502).end();
+        return;
+      }
+      const contentType = upstream.headers.get('content-type') || 'image/png';
+      if (!contentType.startsWith('image/')) {
+        res.status(415).json({ error: 'Custom tile endpoint did not return an image.' });
+        return;
+      }
+      const buffer = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buffer);
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid custom URL.' });
+  }
+});
+
+// USGS 3DEP 1m DEM Contour generation endpoint
+app.post('/api/elevation/contours', async (req, res) => {
+  const body = req.body ?? {};
+  const north = Number(body.north);
+  const south = Number(body.south);
+  const east = Number(body.east);
+  const west = Number(body.west);
+  const interval = Number(body.interval);
+  const units = body.units === 'm' ? 'm' : 'ft';
+  const allowedSources: ElevationSourceId[] = ['usgs-3dep-1m', 'usgs-3dep-1m-strict', 'terrarium-global'];
+  const source: ElevationSourceId = allowedSources.includes(body.source) ? body.source : 'usgs-3dep-1m';
+  const gridSize = Number(body.gridSize) || 400;
+  const indexEvery = Number(body.indexEvery) || 5;
+  const smoothIterations = Number(body.smoothIterations ?? 1);
+
+  if (
+    !Number.isFinite(north) ||
+    !Number.isFinite(south) ||
+    !Number.isFinite(east) ||
+    !Number.isFinite(west) ||
+    south >= north ||
+    west >= east ||
+    south < -85 ||
+    north > 85 ||
+    west < -180 ||
+    east > 180
+  ) {
+    res.status(400).json({ error: 'Invalid geographic bounding box.' });
+    return;
+  }
+
+  if (north - south > 2.5 || east - west > 2.5) {
+    res.status(400).json({ error: 'Selected contour area is too large. Zoom in or select a smaller bounding box (under 2.5 degrees).' });
+    return;
+  }
+
+  if (!Number.isFinite(interval) || interval < 0.25 || interval > 5000) {
+    res.status(400).json({ error: 'Contour interval must be between 0.25 and 5,000.' });
+    return;
+  }
+
+  try {
+    const result = await generateContours({
+      north,
+      south,
+      east,
+      west,
+      interval,
+      units,
+      source,
+      gridSize,
+      indexEvery,
+      smoothIterations,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to generate contours from DEM.',
+    });
+  }
+});
+
+// Lazy-initialized sql.js engine for genuine MBTiles 1.3 SQLite binary exports
+let sqlPromise: ReturnType<typeof initSqlJs> | null = null;
+function getSqlEngine() {
+  if (!sqlPromise) {
+    const wasmPath = path.resolve(__dirname, 'node_modules/sql.js/dist/sql-wasm.wasm');
+    sqlPromise = initSqlJs({
+      locateFile: () => wasmPath,
+    });
+  }
+  return sqlPromise;
+}
+
+// Genuine MBTiles 1.3 SQLite binary packager
+app.post('/api/export/mbtiles', async (req, res) => {
+  const body = req.body ?? {};
+  const meta = body.metadata ?? {};
+  const tiles = Array.isArray(body.tiles) ? body.tiles : [];
+
+  if (tiles.length === 0 || tiles.length > 5000) {
+    res.status(400).json({ error: 'Tile batch must contain between 1 and 5,000 tiles.' });
+    return;
+  }
+
+  try {
+    const SQL = await getSqlEngine();
+    const db = new SQL.Database();
+
+    db.run(`
+      CREATE TABLE metadata (name text, value text);
+      CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+      CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);
+    `);
+
+    const safeMeta: [string, string][] = [
+      ['name', String(meta.name || 'TopoPress Map Export').slice(0, 120)],
+      ['type', 'baselayer'],
+      ['version', '1.3'],
+      ['description', String(meta.description || 'Exported with TopoPress').slice(0, 300)],
+      ['format', meta.format === 'png' ? 'png' : 'jpg'],
+      ['bounds', String(meta.bounds || '-180,-85,180,85').slice(0, 100)],
+      ['center', String(meta.center || '0,0,12').slice(0, 60)],
+      ['minzoom', String(Number.parseInt(String(meta.minzoom ?? 0), 10) || 0)],
+      ['maxzoom', String(Number.parseInt(String(meta.maxzoom ?? 14), 10) || 14)],
+    ];
+
+    const metaStmt = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
+    for (const [k, v] of safeMeta) {
+      metaStmt.run([k, v]);
+    }
+    metaStmt.free();
+
+    const tileStmt = db.prepare(
+      'INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?, ?, ?, ?)'
+    );
+
+    for (const t of tiles) {
+      const z = Number.parseInt(String(t?.z), 10);
+      const x = Number.parseInt(String(t?.x), 10);
+      const y = Number.parseInt(String(t?.y), 10);
+      const b64 = typeof t?.dataBase64 === 'string' ? t.dataBase64 : '';
+      if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y) || !b64) {
+        continue;
+      }
+      // MBTiles specification requires TMS row numbering (flipped Y)
+      const tmsY = (1 << z) - 1 - y;
+      const bytes = Uint8Array.from(Buffer.from(b64, 'base64'));
+      tileStmt.run([z, x, tmsY, bytes]);
+    }
+    tileStmt.free();
+
+    const binary = db.export();
+    db.close();
+
+    const safeFilename = String(meta.name || 'topopress-export')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 60);
+
+    res.setHeader('Content-Type', 'application/vnd.sqlite3');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.mbtiles"`);
+    res.send(Buffer.from(binary));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to package MBTiles SQLite archive.',
+    });
+  }
+});
+
+// Place / coordinate geocoding proxy via Nominatim
+app.get('/api/geocode', async (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!q || q.length > 120) {
+    res.status(400).json({ error: 'Query must be between 1 and 120 characters.' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(q)}`;
+    const upstream = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'TopoPress/1.0 (Cartographic Print Studio)',
+        Accept: 'application/json',
+      },
+    });
+    if (!upstream.ok) {
+      res.status(502).json({ error: 'Geocoding service unavailable.' });
+      return;
+    }
+    const items = (await upstream.json()) as Array<{
+      display_name: string;
+      lat: string;
+      lon: string;
+      boundingbox?: [string, string, string, string];
+    }>;
+    res.json(
+      items.map((item) => ({
+        name: item.display_name,
+        lat: Number(item.lat),
+        lng: Number(item.lon),
+        bbox: item.boundingbox
+          ? {
+              south: Number(item.boundingbox[0]),
+              north: Number(item.boundingbox[1]),
+              west: Number(item.boundingbox[2]),
+              east: Number(item.boundingbox[3]),
+            }
+          : undefined,
+      }))
+    );
+  } catch {
+    res.status(504).json({ error: 'Location search timed out.' });
+  } finally {
+    clearTimeout(timeout);
+  }
+});
+
+// Streaming disk-backed MBTiles 1.3 export job (supports up to 50,000 tiles and zoom level 20)
+app.post('/api/export/mbtiles/start', async (req, res) => {
+  const body = req.body ?? {};
+  const b = body.bounds ?? {};
+  const north = Number(b.north);
+  const south = Number(b.south);
+  const east = Number(b.east);
+  const west = Number(b.west);
+  const minZoom = Number.parseInt(String(body.minZoom ?? ''), 10);
+  const maxZoom = Number.parseInt(String(body.maxZoom ?? ''), 10);
+  const sourceId = typeof body.sourceId === 'string' ? body.sourceId : '';
+  const customTemplate = typeof body.customTemplate === 'string' ? body.customTemplate.trim() : '';
+  const format = body.format === 'png' ? 'png' : 'jpg';
+  const name = typeof body.name === 'string' ? body.name : 'TopoPress Map';
+  const description = typeof body.description === 'string' ? body.description : 'Exported with TopoPress';
+  const rawOverlays = Array.isArray(body.rasterOverlays) ? body.rasterOverlays : [];
+  const rasterOverlays: OverlayBakeSpec[] = [];
+  for (const item of rawOverlays.slice(0, 12)) {
+    if (
+      item &&
+      typeof item.id === 'string' &&
+      /^[a-f0-9]{16,32}$/.test(item.id)
+    ) {
+      const op = Number(item.opacity);
+      rasterOverlays.push({
+        id: item.id,
+        opacity: Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 1,
+      });
+    }
+  }
+
+  if (
+    !Number.isFinite(north) ||
+    !Number.isFinite(south) ||
+    !Number.isFinite(east) ||
+    !Number.isFinite(west) ||
+    south >= north ||
+    west >= east ||
+    south < -85 ||
+    north > 85 ||
+    west < -180 ||
+    east > 180
+  ) {
+    res.status(400).json({ error: 'Invalid geographic bounding box.' });
+    return;
+  }
+
+  if (
+    !Number.isInteger(minZoom) ||
+    !Number.isInteger(maxZoom) ||
+    minZoom < 0 ||
+    maxZoom > MAX_MBTILES_ZOOM ||
+    minZoom > maxZoom
+  ) {
+    res.status(400).json({ error: `Zoom range must be between 0 and ${MAX_MBTILES_ZOOM}.` });
+    return;
+  }
+
+  const isCustom = Boolean(customTemplate);
+  if (isCustom) {
+    try {
+      const subdomains = customTemplate.includes('{s}') ? ['a', 'b', 'c'] : ['a'];
+      for (const s of subdomains) {
+        const sample = customTemplate
+          .replaceAll('{z}', '1')
+          .replaceAll('{x}', '0')
+          .replaceAll('{y}', '0')
+          .replaceAll('{-y}', '1')
+          .replaceAll('{s}', s);
+        await validatePublicHttpsUrl(sample);
+      }
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid custom tile URL.' });
+      return;
+    }
+  } else if (!buildAllowlistedTileUrl(sourceId, 1, 0, 0)) {
+    res.status(400).json({ error: 'Unsupported built-in tile source.' });
+    return;
+  }
+
+  const fetchTileBuffer = async (
+    z: number,
+    x: number,
+    y: number,
+    signal: AbortSignal
+  ): Promise<Buffer | null> => {
+    let baseBuf: Buffer | null = null;
+    let url: string | null = null;
+    if (isCustom) {
+      const tmsY = (1 << z) - 1 - y;
+      url = customTemplate
+        .replaceAll('{z}', String(z))
+        .replaceAll('{x}', String(x))
+        .replaceAll('{y}', String(y))
+        .replaceAll('{-y}', String(tmsY))
+        .replaceAll('{s}', ['a', 'b', 'c'][(x + y) % 3]);
+    } else {
+      const cacheKey = `${sourceId}/${z}/${x}/${y}`;
+      const cached = getCachedTile(cacheKey);
+      if (cached) {
+        baseBuf = cached.buffer;
+      } else {
+        url = buildAllowlistedTileUrl(sourceId, z, x, y);
+      }
+    }
+    if (!baseBuf && !isCustom && sourceId === 'usgs-imagery-topo') {
+      const reqController = new AbortController();
+      const onParentAbort = () => reqController.abort();
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      const timer = setTimeout(() => reqController.abort(), 12000);
+      try {
+        const result = await fetchUsgsImageryTopoTile(z, x, y, reqController.signal);
+        if (result.status === 'ok') {
+          baseBuf = result.buffer;
+        }
+      } catch {
+        baseBuf = null;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    } else if (!baseBuf && url) {
+      const reqController = new AbortController();
+      const onParentAbort = () => reqController.abort();
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      const timer = setTimeout(() => reqController.abort(), 12000);
+
+      try {
+        const upstream = await fetch(url, {
+          signal: reqController.signal,
+          redirect: isCustom ? 'error' : 'follow',
+          headers: TILE_FETCH_HEADERS,
+        });
+        if (upstream.ok) {
+          const contentType = upstream.headers.get('content-type') || '';
+          if (!isCustom || contentType.startsWith('image/')) {
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            if (buf.length >= 20) {
+              baseBuf = buf;
+            }
+          }
+        }
+      } catch {
+        baseBuf = null;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    }
+
+    if (rasterOverlays.length > 0) {
+      try {
+        return await compositeOverlaysOnTile(baseBuf, format, z, x, y, rasterOverlays);
+      } catch {
+        return baseBuf;
+      }
+    }
+    return baseBuf;
+  };
+
+  try {
+    const job = startMbtilesJob(
+      {
+        name,
+        description,
+        sourceId,
+        customTemplate: isCustom ? customTemplate : undefined,
+        format,
+        bounds: { north, south, east, west },
+        minZoom,
+        maxZoom,
+      },
+      fetchTileBuffer
+    );
+    res.json({
+      id: job.id,
+      status: job.status,
+      total: job.total,
+      completed: job.completed,
+      written: job.written,
+      failed: job.failed,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start MBTiles export.' });
+  }
+});
+
+app.get('/api/export/mbtiles/jobs/:id', (req, res) => {
+  const job = getJob(req.params.id);
+  if (!job) {
+    res.status(404).json({ error: 'MBTiles export job not found.' });
+    return;
+  }
+  res.json({
+    id: job.id,
+    status: job.status,
+    total: job.total,
+    completed: job.completed,
+    written: job.written,
+    failed: job.failed,
+    sizeBytes: job.sizeBytes,
+    error: job.error,
+    filename: job.filename,
+  });
+});
+
+app.delete('/api/export/mbtiles/jobs/:id', (req, res) => {
+  const ok = cancelJob(req.params.id);
+  res.json({ cancelled: ok });
+});
+
+app.get('/api/export/mbtiles/jobs/:id/download', (req, res) => {
+  const job = getJob(req.params.id);
+  const safeRoot = path.resolve(os.tmpdir(), 'topopress_mbtiles') + path.sep;
+  if (
+    !job ||
+    job.status !== 'ready' ||
+    !path.resolve(job.filePath).startsWith(safeRoot) ||
+    !fs.existsSync(job.filePath)
+  ) {
+    res.status(404).json({ error: 'MBTiles file is not ready or has expired.' });
+    return;
+  }
+
+  const totalSize = job.sizeBytes;
+  const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+  res.setHeader('Content-Type', 'application/vnd.sqlite3');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Total-Size', String(totalSize));
+
+  // Proxy-safe chunk slicing via query params (?offset=0&length=8388608)
+  if (req.query.offset !== undefined || req.query.length !== undefined) {
+    const rawOffset = String(req.query.offset ?? '');
+    const rawLength = String(req.query.length ?? '');
+    if (!/^\d+$/.test(rawOffset) || !/^\d+$/.test(rawLength)) {
+      res.status(400).json({ error: 'Invalid chunk offset or length.' });
+      return;
+    }
+    const offset = Number.parseInt(rawOffset, 10);
+    const requestedLen = Number.parseInt(rawLength, 10);
+    if (
+      !Number.isSafeInteger(offset) ||
+      !Number.isSafeInteger(requestedLen) ||
+      offset < 0 ||
+      offset >= totalSize ||
+      requestedLen < 1 ||
+      requestedLen > MAX_CHUNK_BYTES
+    ) {
+      res.status(416).json({ error: 'Requested chunk range is out of bounds.' });
+      return;
+    }
+    const end = Math.min(totalSize - 1, offset + requestedLen - 1);
+    const chunkLen = end - offset + 1;
+    res.setHeader('Content-Length', String(chunkLen));
+    res.setHeader('Content-Range', `bytes ${offset}-${end}/${totalSize}`);
+    const stream = fs.createReadStream(job.filePath, { start: offset, end });
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    stream.pipe(res);
+    return;
+  }
+
+  // Standard HTTP Range support
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && /^bytes=\d+-\d*$/.test(rangeHeader)) {
+    const [rawStart, rawEnd] = rangeHeader.replace('bytes=', '').split('-');
+    const start = Number.parseInt(rawStart, 10);
+    const parsedEnd = rawEnd ? Number.parseInt(rawEnd, 10) : Math.min(totalSize - 1, start + MAX_CHUNK_BYTES - 1);
+    const end = Math.min(totalSize - 1, parsedEnd);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= totalSize) {
+      res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+      return;
+    }
+    const chunkLen = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunkLen));
+    const stream = fs.createReadStream(job.filePath, { start, end });
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    stream.pipe(res);
+    return;
+  }
+
+  res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+  res.setHeader('Content-Length', String(totalSize));
+  const stream = fs.createReadStream(job.filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.end();
+  });
+  stream.pipe(res);
+});
+
+// GeoTIFF Raster Overlay upload, listing, tile serving, and deletion
+app.get('/api/rasters', (_req, res) => {
+  res.json(listRasterOverlays());
+});
+
+app.post(
+  '/api/rasters/upload',
+  express.raw({ type: '*/*', limit: '205mb' }),
+  async (req, res) => {
+    const rawName = typeof req.query.name === 'string' ? req.query.name : 'imagery.tif';
+    const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (bodyBuf.length === 0) {
+      res.status(400).json({ error: 'No GeoTIFF file payload received.' });
+      return;
+    }
+    try {
+      const meta = await ingestGeoTiffBuffer(bodyBuf, rawName);
+      res.status(201).json(meta);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to process uploaded GeoTIFF.',
+      });
+    }
+  }
+);
+
+app.delete('/api/rasters/:id', (req, res) => {
+  const deleted = deleteRasterOverlay(req.params.id);
+  if (!deleted) {
+    res.status(404).json({ error: 'GeoTIFF overlay not found.' });
+    return;
+  }
+  res.json({ deleted: true });
+});
+
+app.get('/api/rasters/:id/tiles/:z/:x/:y.png', async (req, res) => {
+  const { id } = req.params;
+  const z = Number.parseInt(req.params.z, 10);
+  const x = Number.parseInt(req.params.x, 10);
+  const y = Number.parseInt(req.params.y, 10);
+
+  if (
+    !/^[a-f0-9]{16,32}$/.test(id) ||
+    !Number.isInteger(z) ||
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    z < 0 ||
+    z > 20 ||
+    x < 0 ||
+    y < 0 ||
+    x >= 2 ** z ||
+    y >= 2 ** z
+  ) {
+    res.status(400).end();
+    return;
+  }
+
+  try {
+    const png = await renderRasterTilePng(id, z, x, y);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(png ?? TRANSPARENT_PNG);
+  } catch {
+    res.setHeader('Content-Type', 'image/png');
+    res.send(TRANSPARENT_PNG);
+  }
+});
+
+// Catalog of all official EPSG NAD83 & NAD27 coordinate systems for CAD/DXF & Print Layout
+app.get('/api/crs/nad', (_req, res) => {
+  try {
+    const systems = getAllNadCoordinateSystems();
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.json(systems);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to load NAD coordinate system catalog.',
+    });
+  }
+});
+
+// Sample vertex elevations from USGS 3DEP 1m DEM for custom drawn vector features
+app.post('/api/elevation/sample', async (req, res) => {
+  const rawPoints = req.body?.points;
+  if (!Array.isArray(rawPoints) || rawPoints.length === 0 || rawPoints.length > 500) {
+    res.status(400).json({ error: 'Provide between 1 and 500 [lng, lat] points.' });
+    return;
+  }
+
+  const points: Array<[number, number]> = [];
+  for (const pt of rawPoints) {
+    if (!Array.isArray(pt) || pt.length < 2) {
+      res.status(400).json({ error: 'Each point must be a [lng, lat] pair.' });
+      return;
+    }
+    const lng = Number(pt[0]);
+    const lat = Number(pt[1]);
+    if (
+      !Number.isFinite(lng) ||
+      !Number.isFinite(lat) ||
+      lng < -180 ||
+      lng > 180 ||
+      lat < -85 ||
+      lat > 85
+    ) {
+      res.status(400).json({ error: 'Coordinates out of valid geographic bounds.' });
+      return;
+    }
+    points.push([lng, lat]);
+  }
+
+  try {
+    const result = await sampleVertexElevations(points);
+    res.json(result);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'USGS 3DEP elevation sampling failed.',
+    });
+  }
+});
+
+async function startServer() {
+  const PORT = 3000;
+  const distDir = path.resolve(__dirname, 'dist');
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`TopoPress server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

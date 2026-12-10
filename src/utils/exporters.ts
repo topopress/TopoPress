@@ -1,0 +1,1727 @@
+import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
+import proj4 from 'proj4';
+import type {
+  BaseLayerSource,
+  BoundingBox,
+  DownloadedTileSet,
+  PrintLayoutConfig,
+  RasterOverlay,
+  VectorLayer,
+} from '../types/map';
+import { US_SURVEY_FEET_PER_METER } from './dxfExporter';
+import {
+  buildProxyTileUrl,
+  computePrintFrameBounds,
+  enumerateTilesForBbox,
+  formatCoord,
+  getPaperDimensionsIn,
+  lngLatToTileFloat,
+  pickImperialScaleBarLength,
+  pickOptimalPrintZoom,
+  pickScaleBarLength,
+  tileToBounds,
+} from './geo';
+import { getAllTilesForSet, saveTileSetWithBlobs } from './tileDb';
+
+export function triggerFileDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function sanitizeFileSlug(name: string): string {
+  return (
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 50) || 'topopress_map'
+  );
+}
+
+async function blobToImageBitmapOrImg(blob: Blob): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(blob);
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = (err) => {
+      URL.revokeObjectURL(url);
+      reject(err);
+    };
+    img.src = url;
+  });
+}
+
+async function fetchImageFromUrl(url: string): Promise<HTMLImageElement | null> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (blob.size < 20) return null;
+    return await blobToImageBitmapOrImg(blob);
+  } catch {
+    return null;
+  }
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      if (signal?.aborted) return;
+      const idx = cursor++;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function drawVectorsOnMapRect(
+  ctx: CanvasRenderingContext2D,
+  vectorLayers: VectorLayer[],
+  bounds: BoundingBox,
+  rectX: number,
+  rectY: number,
+  rectW: number,
+  rectH: number,
+  zoomRef: number,
+  scaleFactor: number
+) {
+  const nwTile = lngLatToTileFloat(bounds.west, bounds.north, zoomRef);
+  const seTile = lngLatToTileFloat(bounds.east, bounds.south, zoomRef);
+  const tileSpanX = Math.max(1e-9, seTile.x - nwTile.x);
+  const tileSpanY = Math.max(1e-9, seTile.y - nwTile.y);
+
+  const project = (lng: number, lat: number): [number, number] => {
+    const pt = lngLatToTileFloat(lng, lat, zoomRef);
+    const px = rectX + ((pt.x - nwTile.x) / tileSpanX) * rectW;
+    const py = rectY + ((pt.y - nwTile.y) / tileSpanY) * rectH;
+    return [px, py];
+  };
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(rectX, rectY, rectW, rectH);
+  ctx.clip();
+
+  for (const layer of vectorLayers) {
+    if (!layer.visible) continue;
+    ctx.save();
+    ctx.globalAlpha = layer.opacity;
+    ctx.strokeStyle = layer.color;
+    ctx.fillStyle = layer.color;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const labelCandidates: Array<{ x: number; y: number; text: string; angle: number }> = [];
+
+    for (const feature of layer.geojson.features) {
+      const geom = feature.geometry;
+      if (!geom) continue;
+      const props = feature.properties || {};
+      const isIndex = Boolean(props.isIndex);
+      const baseWeight = Math.max(0.75, layer.weight) * scaleFactor;
+      ctx.lineWidth = layer.kind === 'contours' ? (isIndex ? baseWeight * 1.85 : baseWeight * 0.85) : baseWeight;
+
+      if (geom.type === 'Point') {
+        const [lng, lat] = geom.coordinates as [number, number];
+        const [px, py] = project(lng, lat);
+        const r = 4.5 * scaleFactor;
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5 * scaleFactor;
+        ctx.stroke();
+        ctx.strokeStyle = layer.color;
+      } else if (geom.type === 'LineString') {
+        const coords = geom.coordinates as [number, number][];
+        if (coords.length < 2) continue;
+        ctx.beginPath();
+        coords.forEach(([lng, lat], idx) => {
+          const [px, py] = project(lng, lat);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+
+        if (
+          layer.kind === 'contours' &&
+          layer.showLabels !== false &&
+          isIndex &&
+          coords.length >= 6 &&
+          props.elevation !== undefined
+        ) {
+          const midIdx = Math.floor(coords.length / 2);
+          const [x1, y1] = project(coords[midIdx - 1][0], coords[midIdx - 1][1]);
+          const [x2, y2] = project(coords[midIdx + 1][0], coords[midIdx + 1][1]);
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          if (
+            mx > rectX + 24 * scaleFactor &&
+            mx < rectX + rectW - 24 * scaleFactor &&
+            my > rectY + 18 * scaleFactor &&
+            my < rectY + rectH - 18 * scaleFactor
+          ) {
+            let angle = Math.atan2(y2 - y1, x2 - x1);
+            if (angle > Math.PI / 2) angle -= Math.PI;
+            if (angle < -Math.PI / 2) angle += Math.PI;
+            labelCandidates.push({
+              x: mx,
+              y: my,
+              text: `${props.elevation}`,
+              angle,
+            });
+          }
+        }
+      } else if (geom.type === 'MultiLineString') {
+        const lines = geom.coordinates as [number, number][][];
+        for (const coords of lines) {
+          if (coords.length < 2) continue;
+          ctx.beginPath();
+          coords.forEach(([lng, lat], idx) => {
+            const [px, py] = project(lng, lat);
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.stroke();
+        }
+      } else if (geom.type === 'Polygon' || geom.type === 'MultiPolygon') {
+        const polygons =
+          geom.type === 'Polygon'
+            ? [geom.coordinates as [number, number][][]]
+            : (geom.coordinates as [number, number][][][]);
+        for (const poly of polygons) {
+          const outer = poly[0];
+          if (!outer || outer.length < 3) continue;
+          ctx.beginPath();
+          outer.forEach(([lng, lat], idx) => {
+            const [px, py] = project(lng, lat);
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.closePath();
+          ctx.save();
+          ctx.globalAlpha = layer.opacity * 0.18;
+          ctx.fill();
+          ctx.restore();
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Draw de-cluttered contour elevation labels
+    if (labelCandidates.length > 0) {
+      const placed: Array<{ x: number; y: number }> = [];
+      const minSpacing = 70 * scaleFactor;
+      ctx.font = `600 ${Math.round(9 * scaleFactor)}px "IBM Plex Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      for (const lbl of labelCandidates) {
+        const tooClose = placed.some((p) => Math.hypot(p.x - lbl.x, p.y - lbl.y) < minSpacing);
+        if (tooClose) continue;
+        placed.push({ x: lbl.x, y: lbl.y });
+        ctx.save();
+        ctx.translate(lbl.x, lbl.y);
+        ctx.rotate(lbl.angle);
+        ctx.lineWidth = 3 * scaleFactor;
+        ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+        ctx.strokeText(lbl.text, 0, 0);
+        ctx.fillStyle = layer.color;
+        ctx.fillText(lbl.text, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function boundsIntersect(a: BoundingBox, b: BoundingBox): boolean {
+  return a.east > b.west && a.west < b.east && a.north > b.south && a.south < b.north;
+}
+
+export interface RenderPrintOptions {
+  config: PrintLayoutConfig;
+  baseLayer: BaseLayerSource;
+  baseOpacity: number;
+  rasterOverlays?: RasterOverlay[];
+  vectorLayers: VectorLayer[];
+  onProgress?: (pct: number, message: string) => void;
+}
+
+export interface RenderedPrintSheet {
+  canvas: HTMLCanvasElement;
+  paperWidthIn: number;
+  paperHeightIn: number;
+  bounds: BoundingBox;
+  zoomUsed: number;
+  effectiveDpi: number;
+}
+
+export async function renderPrintSheetCanvas(
+  options: RenderPrintOptions
+): Promise<RenderedPrintSheet> {
+  const { config, baseLayer, baseOpacity, rasterOverlays = [], vectorLayers, onProgress } = options;
+  const dims = getPaperDimensionsIn(config);
+  const bounds = computePrintFrameBounds(config);
+
+  // Clamp canvas pixels to max 4600px on longest side to guarantee crispness & browser stability
+  const maxCanvasPx = 4600;
+  const rawW = dims.paperWidthIn * config.dpi;
+  const rawH = dims.paperHeightIn * config.dpi;
+  const shrink = Math.min(1, maxCanvasPx / Math.max(rawW, rawH));
+  const effectiveDpi = config.dpi * shrink;
+
+  const canvasW = Math.round(dims.paperWidthIn * effectiveDpi);
+  const canvasH = Math.round(dims.paperHeightIn * effectiveDpi);
+  const scaleFactor = effectiveDpi / 96;
+
+  const marginPx = config.marginIn * effectiveDpi;
+  const headerPx = dims.headerIn * effectiveDpi;
+  const mapX = Math.round(marginPx);
+  const mapY = Math.round(marginPx + headerPx);
+  const mapW = Math.round(dims.mapWidthIn * effectiveDpi);
+  const mapH = Math.round(dims.mapHeightIn * effectiveDpi);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Unable to acquire 2D canvas context for print rendering.');
+
+  // Crisp paper background
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  // Light map well background
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(mapX, mapY, mapW, mapH);
+
+  // Determine optimal zoom for target pixel width
+  const zoomUsed = pickOptimalPrintZoom(bounds, mapW, baseLayer.maxZoom);
+  const nwTileF = lngLatToTileFloat(bounds.west, bounds.north, zoomUsed);
+  const seTileF = lngLatToTileFloat(bounds.east, bounds.south, zoomUsed);
+
+  const minTx = Math.floor(nwTileF.x);
+  const maxTx = Math.floor(seTileF.x);
+  const minTy = Math.floor(nwTileF.y);
+  const maxTy = Math.floor(seTileF.y);
+
+  const tileCoords: Array<{ x: number; y: number }> = [];
+  for (let ty = minTy; ty <= maxTy; ty++) {
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      tileCoords.push({ x: tx, y: ty });
+    }
+  }
+
+  onProgress?.(5, `Fetching ${tileCoords.length} tiles at zoom ${zoomUsed}...`);
+
+  const tileSpanX = Math.max(1e-9, seTileF.x - nwTileF.x);
+  const tileSpanY = Math.max(1e-9, seTileF.y - nwTileF.y);
+
+  let completed = 0;
+  const images: Array<{ x: number; y: number; img: HTMLImageElement }> = [];
+
+  await runWithConcurrency(tileCoords, 6, async (tc) => {
+    const url = buildProxyTileUrl(baseLayer, zoomUsed, tc.x, tc.y);
+    const img = await fetchImageFromUrl(url);
+    if (img) {
+      images.push({ x: tc.x, y: tc.y, img });
+    }
+    completed++;
+    const pct = 5 + Math.round((completed / Math.max(1, tileCoords.length)) * 75);
+    onProgress?.(pct, `Compositing tiles (${completed}/${tileCoords.length})...`);
+  });
+
+  // Composite base tiles clipped cleanly to map neatline
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(mapX, mapY, mapW, mapH);
+  ctx.clip();
+  ctx.globalAlpha = baseOpacity;
+
+  for (const item of images) {
+    const dx = mapX + ((item.x - nwTileF.x) / tileSpanX) * mapW;
+    const dy = mapY + ((item.y - nwTileF.y) / tileSpanY) * mapH;
+    const dw = (1 / tileSpanX) * mapW + 0.75; // +0.75px prevents hairline seams
+    const dh = (1 / tileSpanY) * mapH + 0.75;
+    ctx.drawImage(item.img, dx, dy, dw, dh);
+  }
+  ctx.restore();
+
+  // Composite visible GeoTIFF imagery overlays above base tiles
+  const activeRasters = rasterOverlays.filter(
+    (r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds)
+  );
+  if (activeRasters.length > 0) {
+    onProgress?.(82, 'Compositing GeoTIFF imagery overlays...');
+    for (const raster of activeRasters) {
+      const overlayImgs: Array<{ x: number; y: number; img: HTMLImageElement }> = [];
+      const overlappingCoords = tileCoords.filter((tc) =>
+        boundsIntersect(tileToBounds(tc.x, tc.y, zoomUsed), raster.bounds)
+      );
+      await runWithConcurrency(overlappingCoords, 6, async (tc) => {
+        const url = `/api/rasters/${encodeURIComponent(raster.id)}/tiles/${zoomUsed}/${tc.x}/${tc.y}.png`;
+        const img = await fetchImageFromUrl(url);
+        if (img && img.naturalWidth > 1) {
+          overlayImgs.push({ x: tc.x, y: tc.y, img });
+        }
+      });
+      if (overlayImgs.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mapX, mapY, mapW, mapH);
+        ctx.clip();
+        ctx.globalAlpha = raster.opacity;
+        for (const item of overlayImgs) {
+          const dx = mapX + ((item.x - nwTileF.x) / tileSpanX) * mapW;
+          const dy = mapY + ((item.y - nwTileF.y) / tileSpanY) * mapH;
+          const dw = (1 / tileSpanX) * mapW + 0.75;
+          const dh = (1 / tileSpanY) * mapH + 0.75;
+          ctx.drawImage(item.img, dx, dy, dw, dh);
+        }
+        ctx.restore();
+      }
+    }
+  }
+
+  // Draw visible vector & USGS 3DEP contour layers
+  onProgress?.(86, 'Rendering vector & contour overlays...');
+  drawVectorsOnMapRect(ctx, vectorLayers, bounds, mapX, mapY, mapW, mapH, zoomUsed, scaleFactor);
+
+  // Optional Coordinate Grid & Neatline Border Tick Marks (in selected CRS & units)
+  const isImperial = config.unitSystem === 'imperial';
+  const crs = config.crs;
+  const projUnitScale = crs.isGeographic ? 1 : isImperial ? US_SURVEY_FEET_PER_METER : 1;
+  const projUnitSuffix = crs.isGeographic ? '°' : isImperial ? 'ftUS' : 'm';
+
+  // Helper to map (lng, lat) to print canvas pixels
+  const lngLatToCanvas = (lng: number, lat: number): [number, number] => {
+    const pt = lngLatToTileFloat(lng, lat, zoomUsed);
+    return [
+      mapX + ((pt.x - nwTileF.x) / tileSpanX) * mapW,
+      mapY + ((pt.y - nwTileF.y) / tileSpanY) * mapH,
+    ];
+  };
+
+  let projConverter: {
+    forward: (coords: [number, number]) => [number, number];
+    inverse: (coords: [number, number]) => [number, number];
+  } | null = null;
+  if (!crs.isGeographic || crs.code !== 'EPSG:4326') {
+    try {
+      const conv = proj4('EPSG:4326', crs.proj4Meters);
+      projConverter = {
+        forward: (c) => conv.forward(c),
+        inverse: (c) => conv.inverse(c),
+      };
+    } catch {
+      projConverter = null;
+    }
+  }
+
+  const pickGridStep = (span: number): number => {
+    const candidates = [
+      10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000,
+      100000, 200000, 250000, 500000, 1000000, 2000000,
+    ];
+    const target = span / 4.2;
+    let best = candidates[candidates.length - 1];
+    let bestDiff = Infinity;
+    for (const c of candidates) {
+      const diff = Math.abs(c - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  const formatProjectedTick = (val: number, axis: 'E' | 'N'): string => {
+    const rounded = Math.round(val);
+    return `${rounded.toLocaleString()} ${axis}`;
+  };
+
+  if (config.showGraticule) {
+    ctx.save();
+    let drewProjectedGrid = false;
+
+    if (!crs.isGeographic && projConverter) {
+      try {
+        // Compute projected extents across perimeter of print frame
+        const perimeterSamples: [number, number][] = [];
+        for (let i = 0; i <= 8; i++) {
+          const f = i / 8;
+          const lng = bounds.west + f * (bounds.east - bounds.west);
+          const lat = bounds.south + f * (bounds.north - bounds.south);
+          perimeterSamples.push([lng, bounds.north], [lng, bounds.south], [bounds.west, lat], [bounds.east, lat]);
+        }
+        let minE = Infinity;
+        let maxE = -Infinity;
+        let minN = Infinity;
+        let maxN = -Infinity;
+        let validCount = 0;
+        for (const [lng, lat] of perimeterSamples) {
+          const [rx, ry] = projConverter.forward([lng, lat]);
+          const e = rx * projUnitScale;
+          const n = ry * projUnitScale;
+          if (Number.isFinite(e) && Number.isFinite(n)) {
+            validCount++;
+            if (e < minE) minE = e;
+            if (e > maxE) maxE = e;
+            if (n < minN) minN = n;
+            if (n > maxN) maxN = n;
+          }
+        }
+
+        const spanE = maxE - minE;
+        const spanN = maxN - minN;
+        if (validCount >= 16 && spanE > 1 && spanN > 1 && spanE < 1e9 && spanN < 1e9) {
+          const stepE = pickGridStep(spanE);
+          const stepN = pickGridStep(spanN);
+          const firstE = Math.ceil(minE / stepE) * stepE;
+          const firstN = Math.ceil(minN / stepN) * stepN;
+
+          const eastingValues: number[] = [];
+          for (let e = firstE; e <= maxE && eastingValues.length < 12; e += stepE) {
+            eastingValues.push(e);
+          }
+          const northingValues: number[] = [];
+          for (let n = firstN; n <= maxN && northingValues.length < 12; n += stepN) {
+            northingValues.push(n);
+          }
+
+          // Helper to trace a projected grid line and find intersections with top/bottom/left/right neatlines
+          const sampleLine = (pts: Array<[number, number]>): Array<[number, number]> => {
+            const out: Array<[number, number]> = [];
+            for (const [e, n] of pts) {
+              const [lng, lat] = projConverter!.inverse([e / projUnitScale, n / projUnitScale]);
+              if (Number.isFinite(lng) && Number.isFinite(lat)) {
+                out.push(lngLatToCanvas(lng, lat));
+              }
+            }
+            return out;
+          };
+
+          const intersectHorizontal = (
+            poly: Array<[number, number]>,
+            targetY: number
+          ): number | null => {
+            for (let i = 0; i < poly.length - 1; i++) {
+              const [x1, y1] = poly[i];
+              const [x2, y2] = poly[i + 1];
+              if ((y1 <= targetY && y2 >= targetY) || (y1 >= targetY && y2 <= targetY)) {
+                const dy = y2 - y1;
+                if (Math.abs(dy) < 1e-6) continue;
+                const t = (targetY - y1) / dy;
+                const ix = x1 + t * (x2 - x1);
+                if (ix >= mapX + 2 && ix <= mapX + mapW - 2) return ix;
+              }
+            }
+            return null;
+          };
+
+          const intersectVertical = (
+            poly: Array<[number, number]>,
+            targetX: number
+          ): number | null => {
+            for (let i = 0; i < poly.length - 1; i++) {
+              const [x1, y1] = poly[i];
+              const [x2, y2] = poly[i + 1];
+              if ((x1 <= targetX && x2 >= targetX) || (x1 >= targetX && x2 <= targetX)) {
+                const dx = x2 - x1;
+                if (Math.abs(dx) < 1e-6) continue;
+                const t = (targetX - x1) / dx;
+                const iy = y1 + t * (y2 - y1);
+                if (iy >= mapY + 2 && iy <= mapY + mapH - 2) return iy;
+              }
+            }
+            return null;
+          };
+
+          const padN = spanN * 0.15;
+          const padE = spanE * 0.15;
+          const eLines = eastingValues.map((e) => {
+            const pts: Array<[number, number]> = [];
+            for (let s = 0; s <= 12; s++) {
+              const n = minN - padN + (s / 12) * (spanN + padN * 2);
+              pts.push([e, n]);
+            }
+            return { val: e, poly: sampleLine(pts) };
+          });
+          const nLines = northingValues.map((n) => {
+            const pts: Array<[number, number]> = [];
+            for (let s = 0; s <= 12; s++) {
+              const e = minE - padE + (s / 12) * (spanE + padE * 2);
+              pts.push([e, n]);
+            }
+            return { val: n, poly: sampleLine(pts) };
+          });
+
+          // Draw clipped dashed projected grid lines inside the neatline
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(mapX, mapY, mapW, mapH);
+          ctx.clip();
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.24)';
+          ctx.lineWidth = Math.max(0.75, 0.6 * scaleFactor);
+          ctx.setLineDash([4 * scaleFactor, 4 * scaleFactor]);
+
+          for (const line of [...eLines, ...nLines]) {
+            if (line.poly.length < 2) continue;
+            ctx.beginPath();
+            line.poly.forEach(([px, py], idx) => {
+              if (idx === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            });
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          // Draw border tick marks and projected Easting/Northing labels
+          ctx.font = `500 ${Math.round(7.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+          ctx.fillStyle = '#334155';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1 * scaleFactor;
+          const tickLen = 5 * scaleFactor;
+
+          let placedTicks = 0;
+          const minHorizGap = 58 * scaleFactor;
+          let lastBottomLabelX = -Infinity;
+
+          for (const line of eLines) {
+            const topX = intersectHorizontal(line.poly, mapY);
+            const botX = intersectHorizontal(line.poly, mapY + mapH);
+            if (topX !== null) {
+              ctx.beginPath();
+              ctx.moveTo(topX, mapY);
+              ctx.lineTo(topX, mapY - tickLen);
+              ctx.stroke();
+              placedTicks++;
+            }
+            if (botX !== null) {
+              ctx.beginPath();
+              ctx.moveTo(botX, mapY + mapH);
+              ctx.lineTo(botX, mapY + mapH + tickLen);
+              ctx.stroke();
+              placedTicks++;
+              if (botX - lastBottomLabelX >= minHorizGap) {
+                lastBottomLabelX = botX;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'top';
+                ctx.fillText(
+                  formatProjectedTick(line.val, 'E'),
+                  botX,
+                  mapY + mapH + tickLen + 2 * scaleFactor
+                );
+              }
+            }
+          }
+
+          const minVertGap = 52 * scaleFactor;
+          let lastLeftLabelY = -Infinity;
+
+          for (const line of nLines) {
+            const leftY = intersectVertical(line.poly, mapX);
+            const rightY = intersectVertical(line.poly, mapX + mapW);
+            if (rightY !== null) {
+              ctx.beginPath();
+              ctx.moveTo(mapX + mapW, rightY);
+              ctx.lineTo(mapX + mapW + tickLen, rightY);
+              ctx.stroke();
+              placedTicks++;
+            }
+            if (leftY !== null) {
+              ctx.beginPath();
+              ctx.moveTo(mapX, leftY);
+              ctx.lineTo(mapX - tickLen, leftY);
+              ctx.stroke();
+              placedTicks++;
+              if (Math.abs(leftY - lastLeftLabelY) >= minVertGap) {
+                lastLeftLabelY = leftY;
+                ctx.save();
+                ctx.translate(mapX - tickLen - 3 * scaleFactor, leftY);
+                ctx.rotate(-Math.PI / 2);
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'bottom';
+                ctx.fillText(formatProjectedTick(line.val, 'N'), 0, 0);
+                ctx.restore();
+              }
+            }
+          }
+
+          if (placedTicks >= 2) {
+            drewProjectedGrid = true;
+          }
+        }
+      } catch {
+        drewProjectedGrid = false;
+      }
+    }
+
+    // Standard Geographic (WGS84 / NAD Geographic) or fallback evenly-spaced border ticks
+    if (!drewProjectedGrid) {
+      const numCols = 4;
+      const numRows = 4;
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.22)';
+      ctx.lineWidth = Math.max(0.75, 0.6 * scaleFactor);
+      ctx.setLineDash([4 * scaleFactor, 4 * scaleFactor]);
+
+      for (let i = 1; i < numCols; i++) {
+        const gx = mapX + (i / numCols) * mapW;
+        ctx.beginPath();
+        ctx.moveTo(gx, mapY);
+        ctx.lineTo(gx, mapY + mapH);
+        ctx.stroke();
+      }
+      for (let j = 1; j < numRows; j++) {
+        const gy = mapY + (j / numRows) * mapH;
+        ctx.beginPath();
+        ctx.moveTo(mapX, gy);
+        ctx.lineTo(mapX + mapW, gy);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      ctx.font = `500 ${Math.round(7.4 * scaleFactor)}px "IBM Plex Mono", monospace`;
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1 * scaleFactor;
+      const tickLen = 5 * scaleFactor;
+
+      for (let i = 0; i <= numCols; i++) {
+        const frac = i / numCols;
+        const gx = mapX + frac * mapW;
+        const lng = bounds.west + frac * (bounds.east - bounds.west);
+        let label = formatCoord(lng, 'lng');
+        if (projConverter) {
+          try {
+            const [rx] = projConverter.forward([lng, bounds.south]);
+            if (Number.isFinite(rx)) {
+              label = crs.isGeographic
+                ? formatCoord(rx, 'lng')
+                : formatProjectedTick(rx * projUnitScale, 'E');
+            }
+          } catch {
+            // keep geographic label
+          }
+        }
+        ctx.beginPath();
+        ctx.moveTo(gx, mapY);
+        ctx.lineTo(gx, mapY - tickLen);
+        ctx.moveTo(gx, mapY + mapH);
+        ctx.lineTo(gx, mapY + mapH + tickLen);
+        ctx.stroke();
+        ctx.textAlign = i === 0 ? 'left' : i === numCols ? 'right' : 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(label, gx, mapY + mapH + tickLen + 2 * scaleFactor);
+      }
+
+      for (let j = 0; j <= numRows; j++) {
+        const frac = j / numRows;
+        const gy = mapY + frac * mapH;
+        const lat = bounds.north - frac * (bounds.north - bounds.south);
+        let label = formatCoord(lat, 'lat');
+        if (projConverter) {
+          try {
+            const [, ry] = projConverter.forward([bounds.west, lat]);
+            if (Number.isFinite(ry)) {
+              label = crs.isGeographic
+                ? formatCoord(ry, 'lat')
+                : formatProjectedTick(ry * projUnitScale, 'N');
+            }
+          } catch {
+            // keep geographic label
+          }
+        }
+        ctx.beginPath();
+        ctx.moveTo(mapX, gy);
+        ctx.lineTo(mapX - tickLen, gy);
+        ctx.moveTo(mapX + mapW, gy);
+        ctx.lineTo(mapX + mapW + tickLen, gy);
+        ctx.stroke();
+        ctx.save();
+        ctx.translate(mapX - tickLen - 3 * scaleFactor, gy);
+        ctx.rotate(-Math.PI / 2);
+        ctx.textAlign = j === 0 ? 'right' : j === numRows ? 'left' : 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(label, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // Cartographic double neatline border
+  ctx.save();
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = Math.max(1.5, 1.4 * scaleFactor);
+  ctx.strokeRect(mapX, mapY, mapW, mapH);
+  ctx.lineWidth = Math.max(0.75, 0.55 * scaleFactor);
+  const outerOffset = 3 * scaleFactor;
+  ctx.strokeRect(
+    mapX - outerOffset,
+    mapY - outerOffset,
+    mapW + outerOffset * 2,
+    mapH + outerOffset * 2
+  );
+  ctx.restore();
+
+  // Optional Company Logo loading
+  let logoImg: HTMLImageElement | null = null;
+  if (config.showLogo && config.logoDataUrl) {
+    logoImg = await new Promise<HTMLImageElement | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = config.logoDataUrl!;
+    });
+  }
+
+  // Draw Company Logo in header-left / header-right / map-corner
+  let titleLeftX = mapX;
+  let scaleRightX = mapX + mapW;
+
+  if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
+    const aspect = logoImg.naturalWidth / logoImg.naturalHeight;
+    if (config.logoPosition === 'header-left' || config.logoPosition === 'header-right') {
+      const maxH = Math.max(24 * scaleFactor, headerPx * 0.72);
+      const maxW = Math.min(mapW * 0.24, 170 * scaleFactor);
+      let drawH = maxH;
+      let drawW = drawH * aspect;
+      if (drawW > maxW) {
+        drawW = maxW;
+        drawH = drawW / aspect;
+      }
+      const drawY = mapY - 8 * scaleFactor - drawH;
+      if (config.logoPosition === 'header-left') {
+        ctx.drawImage(logoImg, mapX, drawY, drawW, drawH);
+        titleLeftX = mapX + drawW + 12 * scaleFactor;
+      } else {
+        const drawX = mapX + mapW - drawW;
+        ctx.drawImage(logoImg, drawX, drawY, drawW, drawH);
+        scaleRightX = drawX - 12 * scaleFactor;
+      }
+    } else if (config.logoPosition === 'map-corner') {
+      const maxH = Math.min(mapH * 0.14, 56 * scaleFactor);
+      const maxW = Math.min(mapW * 0.24, 160 * scaleFactor);
+      let drawH = maxH;
+      let drawW = drawH * aspect;
+      if (drawW > maxW) {
+        drawW = maxW;
+        drawH = drawW / aspect;
+      }
+      const inset = 12 * scaleFactor;
+      const drawX = mapX + mapW - drawW - inset;
+      const drawY = mapY + mapH - drawH - inset;
+      ctx.save();
+      ctx.drawImage(logoImg, drawX, drawY, drawW, drawH);
+      ctx.restore();
+    }
+  }
+
+  // Verbal scale in selected display unit system
+  const verbalScale = isImperial
+    ? config.scaleDenominator / 12 >= 5280
+      ? `1 in = ${(config.scaleDenominator / 12 / 5280).toFixed(2)} mi`
+      : `1 in = ${Math.round(config.scaleDenominator / 12).toLocaleString()} ft`
+    : config.scaleDenominator / 100 >= 1000
+    ? `1 cm = ${(config.scaleDenominator / 100 / 1000).toFixed(2)} km`
+    : `1 cm = ${Math.round(config.scaleDenominator / 100).toLocaleString()} m`;
+
+  // Header Title, Subtitle & Right-Aligned Scale
+  if (config.title.trim() || config.subtitle.trim()) {
+    ctx.save();
+    if (config.title.trim()) {
+      ctx.fillStyle = '#0f172a';
+      ctx.font = `700 ${Math.round(16 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(config.title.trim(), titleLeftX, mapY - 22 * scaleFactor);
+    }
+
+    if (config.subtitle.trim()) {
+      ctx.fillStyle = '#475569';
+      ctx.font = `400 ${Math.round(9.5 * scaleFactor)}px "DM Sans", sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(config.subtitle.trim(), titleLeftX, mapY - 9 * scaleFactor);
+    }
+
+    // Right-aligned scale fraction & verbal scale in selected unit system
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `600 ${Math.round(10 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(
+      `SCALE 1:${config.scaleDenominator.toLocaleString()}`,
+      scaleRightX,
+      mapY - 21 * scaleFactor
+    );
+    ctx.fillStyle = '#475569';
+    ctx.font = `500 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.fillText(verbalScale, scaleRightX, mapY - 9 * scaleFactor);
+    ctx.restore();
+  }
+
+  // Footer Marginalia (Scale Bar, North Arrow, Projection Metadata, Legend)
+  const footerTop = mapY + mapH + (config.showGraticule ? 21 * scaleFactor : 10 * scaleFactor);
+
+  // Left: Calibrated Scale Bar in selected display unit system (Imperial or Metric)
+  if (config.showScaleBar) {
+    ctx.save();
+    const maxBarPx = Math.min(mapW * 0.34, 240 * scaleFactor);
+    const maxBarInches = maxBarPx / effectiveDpi;
+    const maxGroundMeters = maxBarInches * 0.0254 * config.scaleDenominator;
+    const chosen = isImperial
+      ? pickImperialScaleBarLength(maxGroundMeters)
+      : pickScaleBarLength(maxGroundMeters);
+
+    const barPx = (chosen.meters / (0.0254 * config.scaleDenominator)) * effectiveDpi;
+    const barH = 6.5 * scaleFactor;
+    const segments = 4;
+
+    // Parse half-length label neatly
+    const labelMatch = chosen.label.match(/^([\d,.]+)\s*(.+)$/);
+    const halfLabel = labelMatch
+      ? `${(Number(labelMatch[1].replace(/,/g, '')) / 2).toLocaleString(undefined, {
+          maximumFractionDigits: 2,
+        })}`
+      : '';
+
+    ctx.font = `600 ${Math.round(7.5 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.fillStyle = '#0f172a';
+    ctx.textBaseline = 'bottom';
+    ctx.textAlign = 'left';
+    ctx.fillText('0', mapX, footerTop + 9 * scaleFactor);
+    if (halfLabel) {
+      ctx.textAlign = 'center';
+      ctx.fillText(halfLabel, mapX + barPx / 2, footerTop + 9 * scaleFactor);
+    }
+    ctx.textAlign = 'right';
+    ctx.fillText(chosen.label, mapX + barPx, footerTop + 9 * scaleFactor);
+
+    for (let s = 0; s < segments; s++) {
+      const sx = mapX + (s / segments) * barPx;
+      const sw = barPx / segments;
+      ctx.fillStyle = s % 2 === 0 ? '#0f172a' : '#ffffff';
+      ctx.fillRect(sx, footerTop + 11 * scaleFactor, sw, barH);
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85 * scaleFactor;
+      ctx.strokeRect(sx, footerTop + 11 * scaleFactor, sw, barH);
+    }
+
+    ctx.fillStyle = '#475569';
+    ctx.font = `500 ${Math.round(7 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(
+      `${verbalScale} (${isImperial ? 'Imperial' : 'Metric'})`,
+      mapX,
+      footerTop + 11 * scaleFactor + barH + 3.5 * scaleFactor
+    );
+    ctx.restore();
+  }
+
+  // Center: Selected CRS Projection & Source Metadata + Optional Active Layer Legend
+  ctx.save();
+  const centerX = mapX + mapW * 0.5;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#0f172a';
+  ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+  const crsUnitBadge = crs.isGeographic ? 'Deg' : projUnitSuffix;
+  const crsShortName = crs.name.length > 42 ? `${crs.name.slice(0, 41)}…` : crs.name;
+  ctx.fillText(
+    `1:${config.scaleDenominator.toLocaleString()}  ·  ${crsShortName} (${crs.code}, ${crsUnitBadge})  ·  ${baseLayer.name}`,
+    centerX,
+    footerTop + 4 * scaleFactor
+  );
+
+  let centerText = `Center ${formatCoord(config.center.lat, 'lat')}, ${formatCoord(config.center.lng, 'lng')}`;
+  if (!crs.isGeographic && projConverter) {
+    try {
+      const [ce, cn] = projConverter.forward([config.center.lng, config.center.lat]);
+      if (Number.isFinite(ce) && Number.isFinite(cn)) {
+        centerText = `Center E ${Math.round(ce * projUnitScale).toLocaleString()} ${projUnitSuffix}, N ${Math.round(cn * projUnitScale).toLocaleString()} ${projUnitSuffix}`;
+      }
+    } catch {
+      // keep geographic center fallback
+    }
+  }
+  ctx.fillStyle = '#64748b';
+  ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
+  ctx.fillText(
+    `${baseLayer.attribution}  ·  ${centerText}`,
+    centerX,
+    footerTop + 17 * scaleFactor
+  );
+
+  if (config.showLegend) {
+    const activeVecs = vectorLayers.filter((v) => v.visible).slice(0, 4);
+    if (activeVecs.length > 0) {
+      let totalW = 0;
+      ctx.font = `500 ${Math.round(7.5 * scaleFactor)}px "DM Sans", sans-serif`;
+      const items = activeVecs.map((v) => {
+        const w = ctx.measureText(v.name).width + 24 * scaleFactor;
+        totalW += w;
+        return { layer: v, w };
+      });
+      let curX = centerX - totalW / 2;
+      const ly = footerTop + 31 * scaleFactor;
+      for (const item of items) {
+        ctx.strokeStyle = item.layer.color;
+        ctx.lineWidth = 2.2 * scaleFactor;
+        ctx.beginPath();
+        ctx.moveTo(curX, ly + 4 * scaleFactor);
+        ctx.lineTo(curX + 12 * scaleFactor, ly + 4 * scaleFactor);
+        ctx.stroke();
+        ctx.fillStyle = '#334155';
+        ctx.textAlign = 'left';
+        ctx.fillText(item.layer.name, curX + 16 * scaleFactor, ly);
+        curX += item.w;
+      }
+    }
+  }
+  ctx.restore();
+
+  // Right: Crisp North Arrow
+  if (config.showNorthArrow) {
+    ctx.save();
+    const nx = mapX + mapW - 18 * scaleFactor;
+    const ny = footerTop + 20 * scaleFactor;
+    const h = 15 * scaleFactor;
+    const w = 6 * scaleFactor;
+
+    ctx.beginPath();
+    ctx.moveTo(nx, ny - h);
+    ctx.lineTo(nx + w, ny + h * 0.6);
+    ctx.lineTo(nx, ny + h * 0.25);
+    ctx.closePath();
+    ctx.fillStyle = '#0f172a';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(nx, ny - h);
+    ctx.lineTo(nx - w, ny + h * 0.6);
+    ctx.lineTo(nx, ny + h * 0.25);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1 * scaleFactor;
+    ctx.stroke();
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `700 ${Math.round(8.5 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('N', nx, ny - h - 2 * scaleFactor);
+    ctx.restore();
+  }
+
+  onProgress?.(100, 'Print sheet ready.');
+  return {
+    canvas,
+    paperWidthIn: dims.paperWidthIn,
+    paperHeightIn: dims.paperHeightIn,
+    bounds,
+    zoomUsed,
+    effectiveDpi,
+  };
+}
+
+export async function exportPrintPdf(sheet: RenderedPrintSheet, title: string): Promise<void> {
+  const orientation = sheet.paperWidthIn >= sheet.paperHeightIn ? 'landscape' : 'portrait';
+  const pdf = new jsPDF({
+    orientation,
+    unit: 'in',
+    format: [sheet.paperWidthIn, sheet.paperHeightIn],
+    compress: true,
+  });
+  const dataUrl = sheet.canvas.toDataURL('image/jpeg', 0.94);
+  pdf.addImage(dataUrl, 'JPEG', 0, 0, sheet.paperWidthIn, sheet.paperHeightIn, undefined, 'FAST');
+  pdf.save(`${sanitizeFileSlug(title || 'topopress_sheet')}.pdf`);
+}
+
+export async function exportPrintPng(sheet: RenderedPrintSheet, title: string): Promise<void> {
+  const blob = await new Promise<Blob | null>((resolve) =>
+    sheet.canvas.toBlob((b) => resolve(b), 'image/png')
+  );
+  if (!blob) throw new Error('Failed to encode PNG print sheet.');
+  triggerFileDownload(blob, `${sanitizeFileSlug(title || 'topopress_sheet')}.png`);
+}
+
+// --- Download AOI Tiles & Save to IndexedDB ---
+
+export interface DownloadTilesOptions {
+  bounds: BoundingBox;
+  source: BaseLayerSource;
+  minZoom: number;
+  maxZoom: number;
+  packageName: string;
+  rasterOverlays?: RasterOverlay[];
+  onProgress?: (completed: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+export async function downloadAndSaveTileSet(
+  options: DownloadTilesOptions
+): Promise<DownloadedTileSet> {
+  const { bounds, source, minZoom, maxZoom, packageName, rasterOverlays = [], onProgress, signal } =
+    options;
+  const { tiles, totalCount } = enumerateTilesForBbox(bounds, minZoom, maxZoom, 5000);
+
+  if (totalCount === 0) {
+    throw new Error('Selected area contains 0 tiles.');
+  }
+  if (totalCount > 5000) {
+    throw new Error(
+      `Local browser cache supports up to 5,000 tiles (selected ${totalCount.toLocaleString()}). Use Export .mbtiles for up to 50,000 tiles.`
+    );
+  }
+
+  const activeRasters = rasterOverlays.filter(
+    (r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds)
+  );
+
+  const fetched: Array<{ z: number; x: number; y: number; blob: Blob }> = [];
+  let sizeBytes = 0;
+  let completed = 0;
+
+  await runWithConcurrency(
+    tiles,
+    6,
+    async (tc) => {
+      if (signal?.aborted) return;
+      const url = buildProxyTileUrl(source, tc.z, tc.x, tc.y);
+      let baseBlob: Blob | null = null;
+      try {
+        const res = await fetch(url, { signal });
+        if (res.ok) {
+          const blob = await res.blob();
+          if (blob.size > 0) baseBlob = blob;
+        }
+      } catch {
+        // Ignore single tile transient error
+      }
+
+      // Bake overlapping GeoTIFF imagery into cached tile when active
+      const tileBounds = activeRasters.length > 0 ? tileToBounds(tc.x, tc.y, tc.z) : null;
+      const overlappingRasters = tileBounds
+        ? activeRasters.filter((r) => boundsIntersect(r.bounds, tileBounds))
+        : [];
+
+      let finalBlob = baseBlob;
+      if (overlappingRasters.length > 0) {
+        try {
+          const overlayImgs: Array<{ img: HTMLImageElement; opacity: number }> = [];
+          for (const r of overlappingRasters) {
+            const ovImg = await fetchImageFromUrl(
+              `/api/rasters/${encodeURIComponent(r.id)}/tiles/${tc.z}/${tc.x}/${tc.y}.png`
+            );
+            if (ovImg && ovImg.naturalWidth > 1) {
+              overlayImgs.push({ img: ovImg, opacity: r.opacity });
+            }
+          }
+          if (overlayImgs.length > 0) {
+            const c = document.createElement('canvas');
+            c.width = 256;
+            c.height = 256;
+            const cctx = c.getContext('2d');
+            if (cctx) {
+              if (baseBlob) {
+                const baseImg = await blobToImageBitmapOrImg(baseBlob);
+                cctx.drawImage(baseImg, 0, 0, 256, 256);
+              }
+              for (const ov of overlayImgs) {
+                cctx.save();
+                cctx.globalAlpha = ov.opacity;
+                cctx.drawImage(ov.img, 0, 0, 256, 256);
+                cctx.restore();
+              }
+              const mime = source.format === 'png' ? 'image/png' : 'image/jpeg';
+              const baked = await new Promise<Blob | null>((resolve) =>
+                c.toBlob((b) => resolve(b), mime, 0.88)
+              );
+              if (baked && baked.size > 0) finalBlob = baked;
+            }
+          }
+        } catch {
+          // Keep base tile if canvas blend fails
+        }
+      }
+
+      if (finalBlob && finalBlob.size > 0) {
+        fetched.push({ z: tc.z, x: tc.x, y: tc.y, blob: finalBlob });
+        sizeBytes += finalBlob.size;
+      }
+      completed++;
+      onProgress?.(completed, tiles.length);
+    },
+    signal
+  );
+
+  if (signal?.aborted) {
+    throw new Error('Tile download cancelled.');
+  }
+  if (fetched.length === 0) {
+    throw new Error('No tiles could be fetched from the selected map source.');
+  }
+
+  const tileSet: DownloadedTileSet = {
+    id: `tileset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: packageName.trim() || `${source.name} (z${minZoom}-${maxZoom})`,
+    sourceId: source.id,
+    sourceName: source.name,
+    bounds,
+    minZoom,
+    maxZoom,
+    tileCount: fetched.length,
+    sizeBytes,
+    format: source.format,
+    createdAt: Date.now(),
+    visible: true,
+    opacity: 1,
+  };
+
+  await saveTileSetWithBlobs(tileSet, fetched);
+  return tileSet;
+}
+
+// --- Export MBTiles 1.3 SQLite Archive ---
+
+export async function exportTileSetAsMbtiles(
+  tileSet: DownloadedTileSet,
+  onProgress?: (pct: number, msg: string) => void
+): Promise<void> {
+  onProgress?.(10, 'Reading offline tiles from local store...');
+  const records = await getAllTilesForSet(tileSet.id);
+  if (records.length === 0) {
+    throw new Error('No tile blobs found in this offline package.');
+  }
+
+  const payloadTiles: Array<{ z: number; x: number; y: number; dataBase64: string }> = [];
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    const b64 = await blobToBase64(r.blob);
+    payloadTiles.push({ z: r.z, x: r.x, y: r.y, dataBase64: b64 });
+    if (i % 20 === 0) {
+      onProgress?.(10 + Math.round((i / records.length) * 55), `Encoding tiles (${i + 1}/${records.length})...`);
+    }
+  }
+
+  onProgress?.(70, 'Packaging MBTiles 1.3 SQLite database...');
+  const centerLng = (tileSet.bounds.west + tileSet.bounds.east) / 2;
+  const centerLat = (tileSet.bounds.north + tileSet.bounds.south) / 2;
+  const boundsStr = `${tileSet.bounds.west.toFixed(6)},${tileSet.bounds.south.toFixed(6)},${tileSet.bounds.east.toFixed(6)},${tileSet.bounds.north.toFixed(6)}`;
+
+  const response = await fetch('/api/export/mbtiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      metadata: {
+        name: tileSet.name,
+        description: `${tileSet.sourceName} exported from TopoPress`,
+        format: tileSet.format,
+        bounds: boundsStr,
+        center: `${centerLng.toFixed(6)},${centerLat.toFixed(6)},${tileSet.minZoom}`,
+        minzoom: tileSet.minZoom,
+        maxzoom: tileSet.maxZoom,
+      },
+      tiles: payloadTiles,
+    }),
+  });
+
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => ({}));
+    throw new Error((errBody as { error?: string }).error || 'MBTiles packaging failed.');
+  }
+
+  onProgress?.(95, 'Downloading .mbtiles archive...');
+  const sqliteBlob = await response.blob();
+  triggerFileDownload(sqliteBlob, `${sanitizeFileSlug(tileSet.name)}.mbtiles`);
+  onProgress?.(100, 'MBTiles exported.');
+}
+
+export interface ExportMbtilesJobOptions {
+  bounds: BoundingBox;
+  source: BaseLayerSource;
+  minZoom: number;
+  maxZoom: number;
+  packageName: string;
+  rasterOverlays?: RasterOverlay[];
+  onProgress?: (pct: number, msg: string) => void;
+  signal?: AbortSignal;
+}
+
+export interface ExportMbtilesJobResult {
+  written: number;
+  total: number;
+  failed: number;
+  sizeBytes: number;
+  filename: string;
+}
+
+/**
+ * Streams up to 50,000 tiles (up to zoom level 20) directly into a disk-backed
+ * SQLite MBTiles 1.3 database on the server and downloads the finished file.
+ */
+export async function exportAoiAsMbtilesJob(
+  options: ExportMbtilesJobOptions
+): Promise<ExportMbtilesJobResult> {
+  const {
+    bounds,
+    source,
+    minZoom,
+    maxZoom,
+    packageName,
+    rasterOverlays = [],
+    onProgress,
+    signal,
+  } = options;
+  const exportName = packageName.trim() || `${source.name} (z${minZoom}-${maxZoom})`;
+  const activeRasters = rasterOverlays
+    .filter((r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds))
+    .map((r) => ({ id: r.id, opacity: r.opacity }));
+
+  onProgress?.(1, 'Initializing MBTiles 1.3 export job…');
+
+  const startRes = await fetch('/api/export/mbtiles/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      name: exportName,
+      description: `${source.name} exported from TopoPress (z${minZoom}-z${maxZoom})`,
+      sourceId: source.id,
+      customTemplate: source.isCustom ? source.customTemplate : undefined,
+      format: source.format,
+      bounds,
+      minZoom,
+      maxZoom,
+      rasterOverlays: activeRasters,
+    }),
+  });
+
+  const startPayload = (await startRes.json().catch(() => ({}))) as {
+    id?: string;
+    total?: number;
+    error?: string;
+  };
+  if (!startRes.ok || !startPayload.id) {
+    throw new Error(startPayload.error || 'Failed to start MBTiles export job.');
+  }
+
+  const jobId = startPayload.id;
+  const cancelServerJob = () => {
+    void fetch(`/api/export/mbtiles/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  };
+
+  if (signal) {
+    signal.addEventListener('abort', cancelServerJob, { once: true });
+  }
+
+  try {
+    let pollCount = 0;
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error('MBTiles export cancelled.');
+      }
+
+      const waitMs = pollCount < 4 ? 350 : 650;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, waitMs);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      pollCount++;
+
+      if (signal?.aborted) {
+        throw new Error('MBTiles export cancelled.');
+      }
+
+      const statusRes = await fetch(`/api/export/mbtiles/jobs/${encodeURIComponent(jobId)}`, {
+        signal,
+      });
+      const status = (await statusRes.json().catch(() => ({}))) as {
+        status?: 'running' | 'ready' | 'error' | 'cancelled';
+        total?: number;
+        completed?: number;
+        written?: number;
+        failed?: number;
+        sizeBytes?: number;
+        error?: string | null;
+        filename?: string;
+      };
+
+      if (!statusRes.ok) {
+        throw new Error(status.error || 'Lost connection to MBTiles export job.');
+      }
+
+      const total = Math.max(1, status.total ?? startPayload.total ?? 1);
+      const completed = status.completed ?? 0;
+      const pct = Math.min(85, Math.max(2, Math.round((completed / total) * 84)));
+
+      if (status.status === 'running') {
+        onProgress?.(
+          pct,
+          `Packaging ${completed.toLocaleString()} / ${total.toLocaleString()} tiles…`
+        );
+        continue;
+      }
+
+      if (status.status === 'cancelled') {
+        throw new Error('MBTiles export cancelled.');
+      }
+
+      if (status.status === 'error') {
+        throw new Error(status.error || 'MBTiles export failed on server.');
+      }
+
+      if (status.status === 'ready') {
+        const totalBytes = status.sizeBytes ?? 0;
+        const filename = status.filename || `${sanitizeFileSlug(exportName)}.mbtiles`;
+        if (totalBytes < 100) {
+          throw new Error('Generated MBTiles archive is empty.');
+        }
+
+        // Download in 8 MB chunks via authenticated fetch() so reverse-proxy response
+        // caps and navigation auth redirects never corrupt or truncate the SQLite archive.
+        const CHUNK_BYTES = 8 * 1024 * 1024;
+        const SQLITE_MAGIC = [
+          0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+          0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+        ];
+        const chunks: Blob[] = [];
+        let downloaded = 0;
+
+        while (downloaded < totalBytes) {
+          if (signal?.aborted) {
+            throw new Error('MBTiles export cancelled.');
+          }
+
+          const remaining = totalBytes - downloaded;
+          const requestLen = Math.min(CHUNK_BYTES, remaining);
+          const chunkUrl = `/api/export/mbtiles/jobs/${encodeURIComponent(jobId)}/download?offset=${downloaded}&length=${requestLen}`;
+          const chunkRes = await fetch(chunkUrl, { signal, credentials: 'same-origin' });
+          if (!chunkRes.ok) {
+            const errBody = await chunkRes.json().catch(() => ({}));
+            throw new Error(
+              (errBody as { error?: string }).error ||
+                `Failed to download MBTiles archive (HTTP ${chunkRes.status}).`
+            );
+          }
+
+          const contentType = (chunkRes.headers.get('content-type') || '').toLowerCase();
+          if (contentType.includes('text/html')) {
+            throw new Error('Download was interrupted by an unexpected HTML response. Please retry.');
+          }
+
+          if (downloaded === 0) {
+            const firstBuf = await chunkRes.arrayBuffer();
+            const headerBytes = new Uint8Array(firstBuf, 0, Math.min(16, firstBuf.byteLength));
+            const isValidSqlite =
+              headerBytes.length === 16 &&
+              SQLITE_MAGIC.every((byte, idx) => headerBytes[idx] === byte);
+            if (!isValidSqlite) {
+              throw new Error('Downloaded MBTiles file failed SQLite integrity check.');
+            }
+            if (firstBuf.byteLength !== requestLen) {
+              throw new Error(
+                `Incomplete MBTiles chunk received (${firstBuf.byteLength} of ${requestLen} bytes).`
+              );
+            }
+            chunks.push(new Blob([firstBuf], { type: 'application/vnd.sqlite3' }));
+            downloaded += firstBuf.byteLength;
+          } else {
+            const chunkBlob = await chunkRes.blob();
+            if (chunkBlob.size !== requestLen) {
+              throw new Error(
+                `Incomplete MBTiles chunk received (${chunkBlob.size} of ${requestLen} bytes).`
+              );
+            }
+            chunks.push(chunkBlob);
+            downloaded += chunkBlob.size;
+          }
+
+          const dlPct = 85 + Math.round((downloaded / totalBytes) * 14);
+          const dlMb = (downloaded / (1024 * 1024)).toFixed(1);
+          const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+          onProgress?.(dlPct, `Downloading .mbtiles (${dlMb} / ${totalMb} MB)…`);
+        }
+
+        const sqliteBlob = new Blob(chunks, { type: 'application/vnd.sqlite3' });
+        triggerFileDownload(sqliteBlob, filename);
+        onProgress?.(100, 'MBTiles exported.');
+        return {
+          written: status.written ?? 0,
+          total,
+          failed: status.failed ?? 0,
+          sizeBytes: totalBytes,
+          filename,
+        };
+      }
+    }
+  } finally {
+    if (signal) {
+      signal.removeEventListener('abort', cancelServerJob);
+    }
+  }
+}
+
+// --- Export Garmin / Google Earth KMZ GroundOverlay Imagery ---
+
+export async function exportKmzImagery(options: {
+  name: string;
+  bounds: BoundingBox;
+  zoom: number;
+  source?: BaseLayerSource;
+  tileSet?: DownloadedTileSet;
+  burnRasters?: RasterOverlay[];
+  burnVectors?: VectorLayer[];
+  onProgress?: (pct: number, msg: string) => void;
+}): Promise<void> {
+  const { name, bounds, zoom, source, tileSet, burnRasters = [], burnVectors, onProgress } = options;
+  const nw = lngLatToTileFloat(bounds.west, bounds.north, zoom);
+  const se = lngLatToTileFloat(bounds.east, bounds.south, zoom);
+
+  const minTx = Math.floor(nw.x);
+  const maxTx = Math.floor(se.x);
+  const minTy = Math.floor(nw.y);
+  const maxTy = Math.floor(se.y);
+
+  const cols = maxTx - minTx + 1;
+  const rows = maxTy - minTy + 1;
+
+  if (cols * rows > 400) {
+    throw new Error(
+      `KMZ export at zoom ${zoom} requires ${cols * rows} base tiles. Lower the KMZ zoom level or shrink the area.`
+    );
+  }
+
+  onProgress?.(10, `Gathering ${cols * rows} tiles for KMZ super-overlay...`);
+
+  // Build map of loaded tile images
+  const tileMap = new Map<string, HTMLImageElement>();
+
+  if (tileSet) {
+    const stored = await getAllTilesForSet(tileSet.id);
+    const matching = stored.filter((t) => t.z === zoom);
+    for (let i = 0; i < matching.length; i++) {
+      const rec = matching[i];
+      try {
+        const img = await blobToImageBitmapOrImg(rec.blob);
+        tileMap.set(`${rec.x}_${rec.y}`, img);
+      } catch {
+        // Skip invalid blob
+      }
+      if (i % 10 === 0) {
+        onProgress?.(10 + Math.round((i / Math.max(1, matching.length)) * 45), 'Decoding cached tiles...');
+      }
+    }
+  } else if (source) {
+    const coords: Array<{ x: number; y: number }> = [];
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        coords.push({ x: tx, y: ty });
+      }
+    }
+    let done = 0;
+    await runWithConcurrency(coords, 6, async (c) => {
+      const img = await fetchImageFromUrl(buildProxyTileUrl(source, zoom, c.x, c.y));
+      if (img) tileMap.set(`${c.x}_${c.y}`, img);
+      done++;
+      onProgress?.(10 + Math.round((done / coords.length) * 40), `Fetching tiles (${done}/${coords.length})...`);
+    });
+  }
+
+  // Fetch any overlapping GeoTIFF imagery overlay tiles to bake into KMZ blocks
+  const activeRasters = burnRasters.filter(
+    (r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds)
+  );
+  const rasterTileMaps = new Map<string, Map<string, HTMLImageElement>>();
+  if (activeRasters.length > 0) {
+    onProgress?.(52, 'Baking GeoTIFF imagery overlays into KMZ...');
+    for (const raster of activeRasters) {
+      const rMap = new Map<string, HTMLImageElement>();
+      const rCoords: Array<{ x: number; y: number }> = [];
+      for (let ty = minTy; ty <= maxTy; ty++) {
+        for (let tx = minTx; tx <= maxTx; tx++) {
+          if (boundsIntersect(tileToBounds(tx, ty, zoom), raster.bounds)) {
+            rCoords.push({ x: tx, y: ty });
+          }
+        }
+      }
+      await runWithConcurrency(rCoords, 6, async (c) => {
+        const img = await fetchImageFromUrl(
+          `/api/rasters/${encodeURIComponent(raster.id)}/tiles/${zoom}/${c.x}/${c.y}.png`
+        );
+        if (img && img.naturalWidth > 1) {
+          rMap.set(`${c.x}_${c.y}`, img);
+        }
+      });
+      rasterTileMaps.set(raster.id, rMap);
+    }
+  }
+
+  // Group into Garmin/Google Earth-friendly blocks of 4×4 tiles (1024×1024 px max per JPEG)
+  const BLOCK = 4;
+  const zip = new JSZip();
+  const filesFolder = zip.folder('files');
+  const overlays: string[] = [];
+
+  const escapeXml = (s: string) =>
+    s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+  let blockIdx = 0;
+  const totalBlocks = Math.ceil(cols / BLOCK) * Math.ceil(rows / BLOCK);
+
+  for (let by = minTy; by <= maxTy; by += BLOCK) {
+    for (let bx = minTx; bx <= maxTx; bx += BLOCK) {
+      const bwTiles = Math.min(BLOCK, maxTx - bx + 1);
+      const bhTiles = Math.min(BLOCK, maxTy - by + 1);
+      const canvas = document.createElement('canvas');
+      canvas.width = bwTiles * 256;
+      canvas.height = bhTiles * 256;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      let hasAnyTile = false;
+      for (let dy = 0; dy < bhTiles; dy++) {
+        for (let dx = 0; dx < bwTiles; dx++) {
+          const key = `${bx + dx}_${by + dy}`;
+          const img = tileMap.get(key);
+          if (img) {
+            ctx.drawImage(img, dx * 256, dy * 256, 256, 256);
+            hasAnyTile = true;
+          }
+          for (const raster of activeRasters) {
+            const ovImg = rasterTileMaps.get(raster.id)?.get(key);
+            if (ovImg) {
+              ctx.save();
+              ctx.globalAlpha = raster.opacity;
+              ctx.drawImage(ovImg, dx * 256, dy * 256, 256, 256);
+              ctx.restore();
+              hasAnyTile = true;
+            }
+          }
+        }
+      }
+      if (!hasAnyTile) continue;
+
+      const nwBounds = tileToBounds(bx, by, zoom);
+      const seBounds = tileToBounds(bx + bwTiles - 1, by + bhTiles - 1, zoom);
+      const blockBounds: BoundingBox = {
+        north: nwBounds.north,
+        west: nwBounds.west,
+        south: seBounds.south,
+        east: seBounds.east,
+      };
+
+      if (burnVectors && burnVectors.length > 0) {
+        drawVectorsOnMapRect(
+          ctx,
+          burnVectors,
+          blockBounds,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+          zoom,
+          1
+        );
+      }
+
+      const jpgBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.88)
+      );
+      if (!jpgBlob) continue;
+
+      const fileName = `tile_${by}_${bx}.jpg`;
+      filesFolder?.file(fileName, jpgBlob);
+
+      overlays.push(`    <GroundOverlay>
+      <name>${escapeXml(name)} (${bx},${by})</name>
+      <drawOrder>50</drawOrder>
+      <Icon>
+        <href>files/${fileName}</href>
+      </Icon>
+      <LatLonBox>
+        <north>${blockBounds.north.toFixed(7)}</north>
+        <south>${blockBounds.south.toFixed(7)}</south>
+        <east>${blockBounds.east.toFixed(7)}</east>
+        <west>${blockBounds.west.toFixed(7)}</west>
+      </LatLonBox>
+    </GroundOverlay>`);
+
+      blockIdx++;
+      onProgress?.(
+        55 + Math.round((blockIdx / Math.max(1, totalBlocks)) * 35),
+        `Encoding KMZ tiles (${blockIdx}/${totalBlocks})...`
+      );
+    }
+  }
+
+  if (overlays.length === 0) {
+    throw new Error('No imagery tiles were available to build the KMZ archive.');
+  }
+
+  const docKml = `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Folder>
+    <name>${escapeXml(name)}</name>
+    <description>Exported from TopoPress (Zoom ${zoom})</description>
+${overlays.join('\n')}
+  </Folder>
+</kml>`;
+
+  zip.file('doc.kml', docKml);
+  onProgress?.(92, 'Compressing .kmz archive...');
+  const kmzBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+  triggerFileDownload(kmzBlob, `${sanitizeFileSlug(name)}.kmz`);
+  onProgress?.(100, 'KMZ exported.');
+}
