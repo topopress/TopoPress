@@ -26,6 +26,7 @@
   ],
   "npmRebuild": false,
   "forceCodeSigning": false,
+  "publish": null,
   "win": {
     "icon": "electron/resources/icon.ico",
     "target": [

@@ -12,9 +12,9 @@
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/server.mjs",
     "electron:dev": "npm run build && npm run build:server && electron .",
-    "dist:win": "npm run build && npm run build:server && electron-builder --win --x64 --config electron-builder.json",
-    "dist:win:portable": "npm run build && npm run build:server && electron-builder --win portable --x64 --config electron-builder.json",
-    "dist:win:installer": "npm run build && npm run build:server && electron-builder --win nsis --x64 --config electron-builder.json",
+    "dist:win": "npm run build && npm run build:server && electron-builder --win --x64 --publish never --config electron-builder.json",
+    "dist:win:portable": "npm run build && npm run build:server && electron-builder --win portable --x64 --publish never --config electron-builder.json",
+    "dist:win:installer": "npm run build && npm run build:server && electron-builder --win nsis --x64 --publish never --config electron-builder.json",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release server.js",
     "lint": "tsc --noEmit"
