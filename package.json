@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "Precision cartographic print studio, MBTiles and KMZ area exporter, USGS 3DEP 1m DEM contour generator, and offline tile and vector layer manager.",
+  "author": "TopoPress",
   "type": "module",
   "main": "electron/main.mjs",
   "scripts": {
@@ -49,7 +50,7 @@
     "autoprefixer": "^10.4.21",
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
