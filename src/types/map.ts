@@ -95,8 +95,11 @@ export const BUILTIN_BASE_LAYERS: BaseLayerSource[] = [
   },
 ];
 
+export type RasterOverlayKind = 'geotiff' | 'mbtiles';
+
 export interface RasterOverlay {
   id: string;
+  kind?: RasterOverlayKind;
   name: string;
   filename: string;
   sizeBytes: number;
@@ -106,6 +109,10 @@ export interface RasterOverlay {
   crsCode: string;
   crsName: string;
   bounds: BoundingBox;
+  minZoom?: number;
+  maxZoom?: number;
+  tileCount?: number;
+  tileFormat?: string;
   createdAt: number;
   visible: boolean;
   opacity: number;
@@ -187,6 +194,8 @@ export const PAPER_PRESETS: PaperPreset[] = [
 export type PrintUnitSystem = 'imperial' | 'metric';
 
 export type PrintLogoPosition = 'header-left' | 'header-right' | 'map-corner';
+export type PrintTitlePosition = 'header-left' | 'header-center' | 'header-right' | 'map-corner';
+export type PrintMarginaliaPosition = 'footer-left' | 'footer-center' | 'footer-right' | 'header-right';
 
 export interface PrintCrsSelection {
   code: string;
@@ -217,6 +226,8 @@ export interface PrintLayoutConfig {
   center: { lat: number; lng: number };
   title: string;
   subtitle: string;
+  titlePosition: PrintTitlePosition;
+  marginaliaPosition: PrintMarginaliaPosition;
   unitSystem: PrintUnitSystem;
   crs: PrintCrsSelection;
   showLogo: boolean;
@@ -227,13 +238,14 @@ export interface PrintLayoutConfig {
   showScaleBar: boolean;
   showNorthArrow: boolean;
   showLegend: boolean;
+  showContourLabels: boolean;
 }
 
 export type ElevationSourceId = 'usgs-3dep-1m' | 'usgs-3dep-1m-strict' | 'terrarium-global';
 
 export interface ContourConfig {
   source: ElevationSourceId;
-  regionMode: 'aoi' | 'print-frame' | 'viewport';
+  regionMode: 'aoi' | 'viewport';
   interval: number;
   units: 'ft' | 'm';
   indexEvery: number;
@@ -241,6 +253,7 @@ export interface ContourConfig {
   smoothIterations: number;
   color: string;
   layerName: string;
+  showLabels: boolean;
 }
 
 export interface TileExportConfig {
@@ -249,6 +262,7 @@ export interface TileExportConfig {
   maxZoom: number;
   packageName: string;
   kmzBurnVectors: boolean;
+  kmzIncludeContourLabels: boolean;
   kmzZoom: number;
   bakeRasters: boolean;
 }

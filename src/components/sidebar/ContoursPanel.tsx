@@ -65,7 +65,7 @@ export function ContoursPanel({
         </select>
 
         <p className="text-[11px] text-slate-500 leading-relaxed">
-          Queries the USGS 3DEP ImageServer in native Web Mercator filtering for 1m LiDAR bare-earth DEMs (<span className="font-mono">LowPS=1</span>). For native 1m spacing, draw a smaller AOI (&le; 650m wide) or choose Ultra sampling.
+          Queries the USGS 3DEP ImageServer in native Web Mercator filtering for 1m LiDAR bare-earth DEMs (<span className="font-mono">LowPS=1</span>) using Ultra 1m sampling with clean cartographic smoothing.
         </p>
       </div>
 
@@ -83,10 +83,9 @@ export function ContoursPanel({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
+        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
           {(
             [
-              ['print-frame', 'Print Frame'],
               ['aoi', 'Selected AOI'],
               ['viewport', 'Map View'],
             ] as const
@@ -108,7 +107,7 @@ export function ContoursPanel({
 
         {config.regionMode === 'aoi' && !hasAoi ? (
           <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
-            No AOI box drawn yet. Draw a box on the map or switch extent to Print Frame or Map View.
+            No AOI box drawn yet. Draw a box on the map or switch extent to Map View.
           </p>
         ) : (
           targetBounds && (
@@ -200,36 +199,8 @@ export function ContoursPanel({
         </div>
       </div>
 
-      {/* Sampling Precision, Smoothing & Layer Style */}
+      {/* Output Layer Style */}
       <div className="pt-4 border-t border-slate-200 space-y-3">
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="block text-[11px] text-slate-500 mb-1">DEM Sample Grid</label>
-            <select
-              value={config.gridSize}
-              onChange={(e) => onChange({ gridSize: Number(e.target.value) })}
-              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
-            >
-              <option value={240}>Fast (240px)</option>
-              <option value={400}>High Detail (400px)</option>
-              <option value={640}>Ultra / 1m Native (640px)</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-[11px] text-slate-500 mb-1">Surface Smoothing</label>
-            <select
-              value={config.smoothIterations}
-              onChange={(e) => onChange({ smoothIterations: Number(e.target.value) })}
-              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
-            >
-              <option value={0}>Off (Exact 1m Grid)</option>
-              <option value={1}>Light (Cartographic)</option>
-              <option value={2}>Medium (Clean Topo)</option>
-              <option value={3}>Heavy (Generalized)</option>
-            </select>
-          </div>
-        </div>
-
         <div className="flex items-center gap-3">
           <div className="flex-1">
             <label className="block text-[11px] text-slate-500 mb-1">Output Layer Name</label>
@@ -251,6 +222,21 @@ export function ContoursPanel({
             />
           </div>
         </div>
+
+        <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-0.5">
+          <input
+            type="checkbox"
+            checked={config.showLabels}
+            onChange={(e) => onChange({ showLabels: e.target.checked })}
+            className="mt-0.5 accent-blue-700 cursor-pointer"
+          />
+          <span>
+            Label index contours with elevation
+            <span className="block text-[11px] text-slate-500">
+              Scales automatically with map zoom; toggleable in exports
+            </span>
+          </span>
+        </label>
       </div>
 
       {/* Generate Action */}

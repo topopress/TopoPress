@@ -69,6 +69,33 @@
   border-radius: 3px;
 }
 
+.contour-index-label-icon {
+  background: transparent;
+  border: none;
+  pointer-events: none !important;
+}
+
+.contour-index-label-text {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  text-shadow:
+    0 0 3px rgba(255, 255, 255, 0.98),
+    -1.2px -1.2px 0 rgba(255, 255, 255, 0.96),
+    1.2px -1.2px 0 rgba(255, 255, 255, 0.96),
+    -1.2px 1.2px 0 rgba(255, 255, 255, 0.96),
+    1.2px 1.2px 0 rgba(255, 255, 255, 0.96),
+    0 -1.5px 0 rgba(255, 255, 255, 0.95),
+    0 1.5px 0 rgba(255, 255, 255, 0.95),
+    -1.5px 0 0 rgba(255, 255, 255, 0.95),
+    1.5px 0 0 rgba(255, 255, 255, 0.95);
+}
+
 .leaflet-tooltip.print-frame-label {
   background: #0f172a;
   border: 1px solid #1e293b;

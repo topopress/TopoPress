@@ -14,6 +14,8 @@ import type {
   PaperSizeId,
   PrintLayoutConfig,
   PrintLogoPosition,
+  PrintMarginaliaPosition,
+  PrintTitlePosition,
   PrintUnitSystem,
 } from '../../types/map';
 import { DEFAULT_WGS84_CRS, PAPER_PRESETS } from '../../types/map';
@@ -509,6 +511,62 @@ export function PrintPanel({
           className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
         />
 
+        {/* Title Placement */}
+        <div className="space-y-1">
+          <label className="block text-[11px] text-slate-500">Title Placement</label>
+          <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-md">
+            {(
+              [
+                ['header-left', 'Header Left'],
+                ['header-center', 'Header Center'],
+                ['header-right', 'Header Right'],
+                ['map-corner', 'Map Corner'],
+              ] as Array<[PrintTitlePosition, string]>
+            ).map(([pos, label]) => (
+              <button
+                key={pos}
+                type="button"
+                onClick={() => onChange({ titlePosition: pos })}
+                className={`py-1 px-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                  config.titlePosition === pos
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Marginalia Info Placement */}
+        <div className="space-y-1">
+          <label className="block text-[11px] text-slate-500">Marginalia Info Placement</label>
+          <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-md">
+            {(
+              [
+                ['footer-left', 'Footer Left'],
+                ['footer-center', 'Footer Center'],
+                ['footer-right', 'Footer Right'],
+                ['header-right', 'Header Right'],
+              ] as Array<[PrintMarginaliaPosition, string]>
+            ).map(([pos, label]) => (
+              <button
+                key={pos}
+                type="button"
+                onClick={() => onChange({ marginaliaPosition: pos })}
+                className={`py-1 px-1.5 text-[11px] font-medium rounded transition-colors cursor-pointer ${
+                  config.marginaliaPosition === pos
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {/* Company Logo Upload & Placement */}
         <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -613,6 +671,7 @@ export function PrintPanel({
               ['showScaleBar', isImperial ? 'Imperial Scale Bar' : 'Metric Scale Bar'],
               ['showNorthArrow', 'North Arrow'],
               ['showLegend', 'Vector Legend'],
+              ['showContourLabels', 'Contour Labels'],
             ] as const
           ).map(([key, label]) => (
             <label key={key} className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">

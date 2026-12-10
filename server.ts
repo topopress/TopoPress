@@ -16,7 +16,7 @@ import {
 import {
   compositeOverlaysOnTile,
   deleteRasterOverlay,
-  ingestGeoTiffBuffer,
+  ingestImageryBuffer,
   listRasterOverlays,
   renderRasterTilePng,
   type OverlayBakeSpec,
@@ -893,7 +893,7 @@ app.get('/api/export/mbtiles/jobs/:id/download', (req, res) => {
   stream.pipe(res);
 });
 
-// GeoTIFF Raster Overlay upload, listing, tile serving, and deletion
+// Imagery Overlay (GeoTIFF & MBTiles) upload, listing, tile serving, and deletion
 app.get('/api/rasters', (_req, res) => {
   res.json(listRasterOverlays());
 });
@@ -905,15 +905,15 @@ app.post(
     const rawName = typeof req.query.name === 'string' ? req.query.name : 'imagery.tif';
     const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
     if (bodyBuf.length === 0) {
-      res.status(400).json({ error: 'No GeoTIFF file payload received.' });
+      res.status(400).json({ error: 'No imagery file payload received.' });
       return;
     }
     try {
-      const meta = await ingestGeoTiffBuffer(bodyBuf, rawName);
+      const meta = await ingestImageryBuffer(bodyBuf, rawName);
       res.status(201).json(meta);
     } catch (err) {
       res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to process uploaded GeoTIFF.',
+        error: err instanceof Error ? err.message : 'Failed to process uploaded imagery.',
       });
     }
   }
@@ -922,7 +922,7 @@ app.post(
 app.delete('/api/rasters/:id', (req, res) => {
   const deleted = deleteRasterOverlay(req.params.id);
   if (!deleted) {
-    res.status(404).json({ error: 'GeoTIFF overlay not found.' });
+    res.status(404).json({ error: 'Imagery overlay not found.' });
     return;
   }
   res.json({ deleted: true });
@@ -940,7 +940,7 @@ app.get('/api/rasters/:id/tiles/:z/:x/:y.png', async (req, res) => {
     !Number.isInteger(x) ||
     !Number.isInteger(y) ||
     z < 0 ||
-    z > 20 ||
+    z > 23 ||
     x < 0 ||
     y < 0 ||
     x >= 2 ** z ||

@@ -1,4 +1,4 @@
-import { Download, Frame, Globe, HardDriveDownload, SquareDashed, X } from 'lucide-react';
+import { Download, Globe, HardDriveDownload, SquareDashed, X } from 'lucide-react';
 import type { BaseLayerSource, BoundingBox, TileExportConfig } from '../../types/map';
 import { estimateKmzSizeBytes, MAX_KMZ_BYTES, MAX_KMZ_TILES } from '../../utils/exporters';
 import { calculateAreaSqKm, enumerateTilesForBbox, formatBytes } from '../../utils/geo';
@@ -10,7 +10,6 @@ interface TileExportPanelProps {
   aoiBounds: BoundingBox | null;
   onSetAoiBounds: (bounds: BoundingBox | null) => void;
   onStartDrawAoi: () => void;
-  onUsePrintFrameAsAoi: () => void;
   onUseViewportAsAoi: () => void;
   onDownloadOfflineOnly: () => void;
   onDownloadAndExportMbtiles: () => void;
@@ -34,7 +33,6 @@ export function TileExportPanel({
   aoiBounds,
   onSetAoiBounds,
   onStartDrawAoi,
-  onUsePrintFrameAsAoi,
   onUseViewportAsAoi,
   onDownloadOfflineOnly,
   onDownloadAndExportMbtiles,
@@ -91,24 +89,14 @@ export function TileExportPanel({
           Draw Selection Box on Map
         </button>
 
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={onUsePrintFrameAsAoi}
-            className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
-          >
-            <Frame className="w-3.5 h-3.5" />
-            Use Print Frame
-          </button>
-          <button
-            type="button"
-            onClick={onUseViewportAsAoi}
-            className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
-          >
-            <Globe className="w-3.5 h-3.5" />
-            Current View
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onUseViewportAsAoi}
+          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+        >
+          <Globe className="w-3.5 h-3.5" />
+          Current Map View
+        </button>
 
         {aoiBounds ? (
           <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 font-mono tabular-nums text-[11px] text-slate-600">
@@ -127,7 +115,7 @@ export function TileExportPanel({
           </div>
         ) : (
           <p className="text-xs text-slate-500">
-            Draw a bounding box or snap to the print frame to calculate tiles for MBTiles and KMZ export.
+            Draw a bounding box or use the current map view to calculate tiles for MBTiles and KMZ export.
           </p>
         )}
       </div>
@@ -169,7 +157,7 @@ export function TileExportPanel({
               className="mt-0.5 accent-blue-700 cursor-pointer"
             />
             <span>
-              Bake {visibleRasterCount} visible GeoTIFF overlay{visibleRasterCount > 1 ? 's' : ''} into MBTiles &amp; KMZ exports
+              Bake {visibleRasterCount} visible imagery overlay{visibleRasterCount > 1 ? 's' : ''} into MBTiles &amp; KMZ exports
             </span>
           </label>
         )}
@@ -299,15 +287,29 @@ export function TileExportPanel({
           </span>
         </div>
 
-        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={config.kmzBurnVectors}
-            onChange={(e) => onChange({ kmzBurnVectors: e.target.checked })}
-            className="accent-blue-700 cursor-pointer"
-          />
-          <span>Burn visible vector &amp; contour layers onto KMZ imagery</span>
-        </label>
+        <div className="space-y-1.5">
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={config.kmzBurnVectors}
+              onChange={(e) => onChange({ kmzBurnVectors: e.target.checked })}
+              className="accent-blue-700 cursor-pointer"
+            />
+            <span>Burn visible vector &amp; contour layers onto KMZ imagery</span>
+          </label>
+
+          {config.kmzBurnVectors && (
+            <label className="flex items-center gap-2 pl-5 text-xs text-slate-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={config.kmzIncludeContourLabels}
+                onChange={(e) => onChange({ kmzIncludeContourLabels: e.target.checked })}
+                className="accent-blue-700 cursor-pointer"
+              />
+              <span>Include index contour elevation labels</span>
+            </label>
+          )}
+        </div>
 
         {tooManyKmzTiles ? (
           <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">

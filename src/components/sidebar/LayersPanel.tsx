@@ -51,7 +51,10 @@ interface LayersPanelProps {
   vectorLayers: VectorLayer[];
   onImportVectorFile: (file: File) => void;
   onToggleVectorVisible: (id: string) => void;
-  onUpdateVectorStyle: (id: string, patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity'>>) => void;
+  onUpdateVectorStyle: (
+    id: string,
+    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'showLabels'>>
+  ) => void;
   onDeleteVectorLayer: (id: string) => void;
   onExportVectorDxf: (layer: VectorLayer) => void;
   onZoomToBounds: (bounds: BoundingBox) => void;
@@ -208,20 +211,20 @@ export function LayersPanel({
         </div>
       </section>
 
-      {/* Section 2: Uploaded GeoTIFF Imagery Overlays */}
+      {/* Section 2: Uploaded Imagery Overlays (GeoTIFF & MBTiles) */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ImageIcon className="w-4 h-4 text-slate-500" />
             <h2 className="text-xs font-semibold text-slate-900">
-              GeoTIFF Imagery ({rasterOverlays.length})
+              Imagery ({rasterOverlays.length})
             </h2>
           </div>
           <div>
             <input
               ref={geotiffInputRef}
               type="file"
-              accept=".tif,.tiff,.geotiff,image/tiff"
+              accept=".tif,.tiff,.geotiff,.mbtiles,image/tiff"
               onChange={handleGeoTiffChange}
               className="hidden"
             />
@@ -232,7 +235,7 @@ export function LayersPanel({
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
               <FileUp className="w-3.5 h-3.5" />
-              {isUploadingRaster ? 'Uploading…' : 'Upload GeoTIFF'}
+              {isUploadingRaster ? 'Uploading…' : 'Upload Imagery'}
             </button>
           </div>
         </div>
@@ -240,7 +243,7 @@ export function LayersPanel({
         {rasterOverlays.length === 0 ? (
           <div className="px-3 py-4 border border-dashed border-slate-200 rounded-md text-center space-y-2">
             <p className="text-xs text-slate-500">
-              Upload georeferenced GeoTIFF imagery (.tif, .tiff) to overlay on the map and bake into MBTiles, KMZ, and Print exports.
+              Upload georeferenced GeoTIFF (.tif, .tiff) or raster MBTiles (.mbtiles) imagery to overlay on the map and bake into MBTiles, KMZ, and Print exports.
             </p>
             <button
               type="button"
@@ -248,79 +251,85 @@ export function LayersPanel({
               onClick={() => geotiffInputRef.current?.click()}
               className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
             >
-              {isUploadingRaster ? 'Processing GeoTIFF…' : 'Select GeoTIFF File'}
+              {isUploadingRaster ? 'Processing Imagery…' : 'Select GeoTIFF or MBTiles'}
             </button>
           </div>
         ) : (
           <div className="space-y-2">
-            {rasterOverlays.map((raster) => (
-              <div
-                key={raster.id}
-                className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-start gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onToggleRasterVisible(raster.id)}
-                      aria-label={raster.visible ? 'Hide GeoTIFF overlay' : 'Show GeoTIFF overlay'}
-                      title={raster.visible ? 'Hide on map & exports' : 'Show on map & bake into exports'}
-                      className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
-                        raster.visible
-                          ? 'text-blue-700 bg-blue-50'
-                          : 'text-slate-400 hover:text-slate-700'
-                      }`}
-                    >
-                      {raster.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                    </button>
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-900 truncate">{raster.name}</div>
-                      <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
-                        {raster.width}×{raster.height} · {raster.crsCode} · {formatBytes(raster.sizeBytes)}
+            {rasterOverlays.map((raster) => {
+              const isMbtiles = raster.kind === 'mbtiles';
+              const metaLine = isMbtiles
+                ? `MBTiles · z${raster.minZoom ?? 0}–${raster.maxZoom ?? 0} · ${(raster.tileCount ?? 0).toLocaleString()} tiles · ${formatBytes(raster.sizeBytes)}`
+                : `GeoTIFF · ${raster.width}×${raster.height} · ${raster.crsCode} · ${formatBytes(raster.sizeBytes)}`;
+              return (
+                <div
+                  key={raster.id}
+                  className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onToggleRasterVisible(raster.id)}
+                        aria-label={raster.visible ? 'Hide imagery overlay' : 'Show imagery overlay'}
+                        title={raster.visible ? 'Hide on map & exports' : 'Show on map & bake into exports'}
+                        className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
+                          raster.visible
+                            ? 'text-blue-700 bg-blue-50'
+                            : 'text-slate-400 hover:text-slate-700'
+                        }`}
+                      >
+                        {raster.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      </button>
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-900 truncate">{raster.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
+                          {metaLine}
+                        </div>
                       </div>
                     </div>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onZoomToBounds(raster.bounds)}
+                        title="Zoom to imagery extent"
+                        aria-label={`Zoom to ${raster.name}`}
+                        className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer"
+                      >
+                        <Crosshair className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRasterOverlay(raster.id)}
+                        title="Remove imagery"
+                        aria-label={`Remove ${raster.name}`}
+                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onZoomToBounds(raster.bounds)}
-                      title="Zoom to GeoTIFF extent"
-                      aria-label={`Zoom to ${raster.name}`}
-                      className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer"
-                    >
-                      <Crosshair className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteRasterOverlay(raster.id)}
-                      title="Remove GeoTIFF"
-                      aria-label={`Remove ${raster.name}`}
-                      className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
 
-                {raster.visible && (
-                  <div className="flex items-center gap-2 pl-7">
-                    <span className="text-[11px] text-slate-500">Opacity</span>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={1}
-                      step={0.05}
-                      value={raster.opacity}
-                      onChange={(e) => onChangeRasterOpacity(raster.id, Number(e.target.value))}
-                      className="flex-1 accent-blue-700"
-                    />
-                    <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
-                      {Math.round(raster.opacity * 100)}%
-                    </span>
-                  </div>
-                )}
-              </div>
-            ))}
+                  {raster.visible && (
+                    <div className="flex items-center gap-2 pl-7">
+                      <span className="text-[11px] text-slate-500">Opacity</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={raster.opacity}
+                        onChange={(e) => onChangeRasterOpacity(raster.id, Number(e.target.value))}
+                        className="flex-1 accent-blue-700"
+                      />
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
+                        {Math.round(raster.opacity * 100)}%
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
@@ -642,6 +651,19 @@ export function LayersPanel({
                           {Math.round(layer.opacity * 100)}%
                         </span>
                       </div>
+                      {layer.kind === 'contours' && (
+                        <label className="flex items-center gap-2 text-[11px] text-slate-700 pt-0.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={layer.showLabels !== false}
+                            onChange={(e) =>
+                              onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                            }
+                            className="accent-blue-700 cursor-pointer"
+                          />
+                          <span>Show index elevation labels</span>
+                        </label>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         <button
                           type="button"

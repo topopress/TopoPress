@@ -112,7 +112,8 @@ function drawVectorsOnMapRect(
   rectW: number,
   rectH: number,
   zoomRef: number,
-  scaleFactor: number
+  scaleFactor: number,
+  includeContourLabels = true
 ) {
   const nwTile = lngLatToTileFloat(bounds.west, bounds.north, zoomRef);
   const seTile = lngLatToTileFloat(bounds.east, bounds.south, zoomRef);
@@ -131,6 +132,15 @@ function drawVectorsOnMapRect(
   ctx.rect(rectX, rectY, rectW, rectH);
   ctx.clip();
 
+  const zoomFontMult =
+    scaleFactor === 1 ? Math.max(0.95, Math.min(1.5, 0.95 + (zoomRef - 12) * 0.1)) : 1;
+  const labelFontPx = Math.round(9.2 * scaleFactor * zoomFontMult);
+  const minLinePx = Math.max(48 * scaleFactor, labelFontPx * 5.2);
+  const repeatPx = Math.max(210 * scaleFactor, labelFontPx * 22);
+  const tangentWindow = Math.max(10 * scaleFactor, labelFontPx * 1.4);
+  const edgePadX = Math.max(24 * scaleFactor, labelFontPx * 2.5);
+  const edgePadY = Math.max(18 * scaleFactor, labelFontPx * 1.9);
+
   for (const layer of vectorLayers) {
     if (!layer.visible) continue;
     ctx.save();
@@ -140,7 +150,81 @@ function drawVectorsOnMapRect(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
+    const allowLayerLabels =
+      includeContourLabels && layer.kind === 'contours' && layer.showLabels !== false;
     const labelCandidates: Array<{ x: number; y: number; text: string; angle: number }> = [];
+
+    const collectLineLabelCandidates = (
+      projectedPts: Array<[number, number]>,
+      elevText: string
+    ) => {
+      if (projectedPts.length < 3) return;
+      const cumLen: number[] = new Array(projectedPts.length);
+      cumLen[0] = 0;
+      for (let i = 1; i < projectedPts.length; i++) {
+        cumLen[i] =
+          cumLen[i - 1] +
+          Math.hypot(
+            projectedPts[i][0] - projectedPts[i - 1][0],
+            projectedPts[i][1] - projectedPts[i - 1][1]
+          );
+      }
+      const totalLen = cumLen[cumLen.length - 1];
+      if (totalLen < minLinePx) return;
+
+      const sampleAt = (dist: number): [number, number] => {
+        const clamped = Math.max(0, Math.min(totalLen, dist));
+        let lo = 0;
+        let hi = cumLen.length - 1;
+        while (lo + 1 < hi) {
+          const mid = (lo + hi) >> 1;
+          if (cumLen[mid] <= clamped) lo = mid;
+          else hi = mid;
+        }
+        const seg = cumLen[hi] - cumLen[lo];
+        const t = seg > 1e-6 ? (clamped - cumLen[lo]) / seg : 0;
+        return [
+          projectedPts[lo][0] + (projectedPts[hi][0] - projectedPts[lo][0]) * t,
+          projectedPts[lo][1] + (projectedPts[hi][1] - projectedPts[lo][1]) * t,
+        ];
+      };
+
+      const targetDists: number[] = [];
+      if (totalLen < repeatPx * 1.35) {
+        targetDists.push(totalLen * 0.5);
+      } else {
+        for (let d = repeatPx * 0.45; d <= totalLen - repeatPx * 0.35; d += repeatPx) {
+          targetDists.push(d);
+        }
+      }
+
+      for (const dist of targetDists) {
+        const [mx, my] = sampleAt(dist);
+        if (
+          mx <= rectX + edgePadX ||
+          mx >= rectX + rectW - edgePadX ||
+          my <= rectY + edgePadY ||
+          my >= rectY + rectH - edgePadY
+        ) {
+          continue;
+        }
+        const [x1, y1] = sampleAt(dist - tangentWindow);
+        const [x2, y2] = sampleAt(dist + tangentWindow);
+        const v1x = mx - x1;
+        const v1y = my - y1;
+        const v2x = x2 - mx;
+        const v2y = y2 - my;
+        const l1 = Math.hypot(v1x, v1y);
+        const l2 = Math.hypot(v2x, v2y);
+        if (l1 < 2 || l2 < 2) continue;
+        if ((v1x * v2x + v1y * v2y) / (l1 * l2) < 0.35) continue;
+
+        let angle = Math.atan2(y2 - y1, x2 - x1);
+        if (angle > Math.PI / 2) angle -= Math.PI;
+        if (angle < -Math.PI / 2) angle += Math.PI;
+        labelCandidates.push({ x: mx, y: my, text: elevText, angle });
+      }
+    };
 
     for (const feature of layer.geojson.features) {
       const geom = feature.geometry;
@@ -164,54 +248,48 @@ function drawVectorsOnMapRect(
       } else if (geom.type === 'LineString') {
         const coords = geom.coordinates as [number, number][];
         if (coords.length < 2) continue;
+        const projected: Array<[number, number]> = new Array(coords.length);
         ctx.beginPath();
         coords.forEach(([lng, lat], idx) => {
-          const [px, py] = project(lng, lat);
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+          const pt = project(lng, lat);
+          projected[idx] = pt;
+          if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+          else ctx.lineTo(pt[0], pt[1]);
         });
         ctx.stroke();
 
-        if (
-          layer.kind === 'contours' &&
-          layer.showLabels !== false &&
-          isIndex &&
-          coords.length >= 6 &&
-          props.elevation !== undefined
-        ) {
-          const midIdx = Math.floor(coords.length / 2);
-          const [x1, y1] = project(coords[midIdx - 1][0], coords[midIdx - 1][1]);
-          const [x2, y2] = project(coords[midIdx + 1][0], coords[midIdx + 1][1]);
-          const mx = (x1 + x2) / 2;
-          const my = (y1 + y2) / 2;
-          if (
-            mx > rectX + 24 * scaleFactor &&
-            mx < rectX + rectW - 24 * scaleFactor &&
-            my > rectY + 18 * scaleFactor &&
-            my < rectY + rectH - 18 * scaleFactor
-          ) {
-            let angle = Math.atan2(y2 - y1, x2 - x1);
-            if (angle > Math.PI / 2) angle -= Math.PI;
-            if (angle < -Math.PI / 2) angle += Math.PI;
-            labelCandidates.push({
-              x: mx,
-              y: my,
-              text: `${props.elevation}`,
-              angle,
-            });
+        if (allowLayerLabels && isIndex && props.elevation !== undefined) {
+          const elevNum = Number(props.elevation);
+          if (Number.isFinite(elevNum)) {
+            const elevText = Number.isInteger(elevNum)
+              ? String(elevNum)
+              : String(Math.round(elevNum * 10) / 10);
+            collectLineLabelCandidates(projected, elevText);
           }
         }
       } else if (geom.type === 'MultiLineString') {
         const lines = geom.coordinates as [number, number][][];
         for (const coords of lines) {
           if (coords.length < 2) continue;
+          const projected: Array<[number, number]> = new Array(coords.length);
           ctx.beginPath();
           coords.forEach(([lng, lat], idx) => {
-            const [px, py] = project(lng, lat);
-            if (idx === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
+            const pt = project(lng, lat);
+            projected[idx] = pt;
+            if (idx === 0) ctx.moveTo(pt[0], pt[1]);
+            else ctx.lineTo(pt[0], pt[1]);
           });
           ctx.stroke();
+
+          if (allowLayerLabels && isIndex && props.elevation !== undefined) {
+            const elevNum = Number(props.elevation);
+            if (Number.isFinite(elevNum)) {
+              const elevText = Number.isInteger(elevNum)
+                ? String(elevNum)
+                : String(Math.round(elevNum * 10) / 10);
+              collectLineLabelCandidates(projected, elevText);
+            }
+          }
         }
       } else if (geom.type === 'Polygon' || geom.type === 'MultiPolygon') {
         const polygons =
@@ -240,8 +318,8 @@ function drawVectorsOnMapRect(
     // Draw de-cluttered contour elevation labels
     if (labelCandidates.length > 0) {
       const placed: Array<{ x: number; y: number }> = [];
-      const minSpacing = 70 * scaleFactor;
-      ctx.font = `600 ${Math.round(9 * scaleFactor)}px "IBM Plex Mono", monospace`;
+      const minSpacing = Math.max(66 * scaleFactor, labelFontPx * 6.5);
+      ctx.font = `600 ${labelFontPx}px "IBM Plex Mono", monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
 
@@ -252,7 +330,7 @@ function drawVectorsOnMapRect(
         ctx.save();
         ctx.translate(lbl.x, lbl.y);
         ctx.rotate(lbl.angle);
-        ctx.lineWidth = 3 * scaleFactor;
+        ctx.lineWidth = Math.max(2.5, 3 * scaleFactor * zoomFontMult);
         ctx.strokeStyle = 'rgba(255,255,255,0.92)';
         ctx.strokeText(lbl.text, 0, 0);
         ctx.fillStyle = layer.color;
@@ -418,7 +496,18 @@ export async function renderPrintSheetCanvas(
 
   // Draw visible vector & USGS 3DEP contour layers
   onProgress?.(86, 'Rendering vector & contour overlays...');
-  drawVectorsOnMapRect(ctx, vectorLayers, bounds, mapX, mapY, mapW, mapH, zoomUsed, scaleFactor);
+  drawVectorsOnMapRect(
+    ctx,
+    vectorLayers,
+    bounds,
+    mapX,
+    mapY,
+    mapW,
+    mapH,
+    zoomUsed,
+    scaleFactor,
+    config.showContourLabels !== false
+  );
 
   // Optional Coordinate Grid & Neatline Border Tick Marks (in selected CRS & units)
   const isImperial = config.unitSystem === 'imperial';
@@ -812,8 +901,8 @@ export async function renderPrintSheetCanvas(
   }
 
   // Draw Company Logo in header-left / header-right / map-corner
-  let titleLeftX = mapX;
-  let scaleRightX = mapX + mapW;
+  let headerLeftX = mapX;
+  let headerRightX = mapX + mapW;
 
   if (logoImg && logoImg.naturalWidth > 0 && logoImg.naturalHeight > 0) {
     const aspect = logoImg.naturalWidth / logoImg.naturalHeight;
@@ -829,11 +918,11 @@ export async function renderPrintSheetCanvas(
       const drawY = mapY - 8 * scaleFactor - drawH;
       if (config.logoPosition === 'header-left') {
         ctx.drawImage(logoImg, mapX, drawY, drawW, drawH);
-        titleLeftX = mapX + drawW + 12 * scaleFactor;
+        headerLeftX = mapX + drawW + 12 * scaleFactor;
       } else {
         const drawX = mapX + mapW - drawW;
         ctx.drawImage(logoImg, drawX, drawY, drawW, drawH);
-        scaleRightX = drawX - 12 * scaleFactor;
+        headerRightX = drawX - 12 * scaleFactor;
       }
     } else if (config.logoPosition === 'map-corner') {
       const maxH = Math.min(mapH * 0.14, 56 * scaleFactor);
@@ -853,7 +942,7 @@ export async function renderPrintSheetCanvas(
     }
   }
 
-  // Verbal scale in selected display unit system
+  // Verbal scale in selected display unit system (shown with bottom scale bar)
   const verbalScale = isImperial
     ? config.scaleDenominator / 12 >= 5280
       ? `1 in = ${(config.scaleDenominator / 12 / 5280).toFixed(2)} mi`
@@ -862,45 +951,127 @@ export async function renderPrintSheetCanvas(
     ? `1 cm = ${(config.scaleDenominator / 100 / 1000).toFixed(2)} km`
     : `1 cm = ${Math.round(config.scaleDenominator / 100).toLocaleString()} m`;
 
-  // Header Title, Subtitle & Right-Aligned Scale
-  if (config.title.trim() || config.subtitle.trim()) {
+  const titlePos = config.titlePosition ?? 'header-left';
+  const marginaliaPos = config.marginaliaPosition ?? 'footer-center';
+
+  // Prepare Marginalia text lines once
+  const crsUnitBadge = crs.isGeographic ? 'Deg' : projUnitSuffix;
+  const crsShortName = crs.name.length > 42 ? `${crs.name.slice(0, 41)}…` : crs.name;
+  const marginaliaLine1 = `1:${config.scaleDenominator.toLocaleString()}  ·  ${crsShortName} (${crs.code}, ${crsUnitBadge})  ·  ${baseLayer.name}`;
+
+  let centerText = `Center ${formatCoord(config.center.lat, 'lat')}, ${formatCoord(config.center.lng, 'lng')}`;
+  if (!crs.isGeographic && projConverter) {
+    try {
+      const [ce, cn] = projConverter.forward([config.center.lng, config.center.lat]);
+      if (Number.isFinite(ce) && Number.isFinite(cn)) {
+        centerText = `Center E ${Math.round(ce * projUnitScale).toLocaleString()} ${projUnitSuffix}, N ${Math.round(cn * projUnitScale).toLocaleString()} ${projUnitSuffix}`;
+      }
+    } catch {
+      // keep geographic center fallback
+    }
+  }
+  const marginaliaLine2 = `${baseLayer.attribution}  ·  ${centerText}`;
+
+  // If Marginalia is placed in Header Right, draw it cleanly in the top-right header
+  let headerRightAvailableX = headerRightX;
+  if (marginaliaPos === 'header-right') {
     ctx.save();
-    if (config.title.trim()) {
-      ctx.fillStyle = '#0f172a';
-      ctx.font = `700 ${Math.round(16 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(config.title.trim(), titleLeftX, mapY - 22 * scaleFactor);
-    }
-
-    if (config.subtitle.trim()) {
-      ctx.fillStyle = '#475569';
-      ctx.font = `400 ${Math.round(9.5 * scaleFactor)}px "DM Sans", sans-serif`;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(config.subtitle.trim(), titleLeftX, mapY - 9 * scaleFactor);
-    }
-
-    // Right-aligned scale fraction & verbal scale in selected unit system
-    ctx.fillStyle = '#0f172a';
-    ctx.font = `600 ${Math.round(10 * scaleFactor)}px "IBM Plex Mono", monospace`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'alphabetic';
-    ctx.fillText(
-      `SCALE 1:${config.scaleDenominator.toLocaleString()}`,
-      scaleRightX,
-      mapY - 21 * scaleFactor
-    );
-    ctx.fillStyle = '#475569';
-    ctx.font = `500 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
-    ctx.fillText(verbalScale, scaleRightX, mapY - 9 * scaleFactor);
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    const mLine1W = ctx.measureText(marginaliaLine1).width;
+    ctx.fillText(marginaliaLine1, headerRightX, mapY - 21 * scaleFactor);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
+    const mLine2W = ctx.measureText(marginaliaLine2).width;
+    ctx.fillText(marginaliaLine2, headerRightX, mapY - 9 * scaleFactor);
+    ctx.restore();
+
+    headerRightAvailableX = headerRightX - Math.max(mLine1W, mLine2W) - 16 * scaleFactor;
+  }
+
+  // Title & Subtitle (configurable placement: header-left | header-center | header-right | map-corner)
+  const cleanTitle = config.title.trim();
+  const cleanSubtitle = config.subtitle.trim();
+  if (cleanTitle || cleanSubtitle) {
+    ctx.save();
+    const titleFont = `700 ${Math.round(16 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
+    const subFont = `400 ${Math.round(9.5 * scaleFactor)}px "DM Sans", sans-serif`;
+
+    if (titlePos === 'map-corner') {
+      ctx.font = titleFont;
+      const titleW = cleanTitle ? ctx.measureText(cleanTitle).width : 0;
+      ctx.font = subFont;
+      const subW = cleanSubtitle ? ctx.measureText(cleanSubtitle).width : 0;
+      const padX = 12 * scaleFactor;
+      const padY = 9 * scaleFactor;
+      const boxW = Math.min(mapW * 0.65, Math.max(titleW, subW) + padX * 2);
+      const lineGap = cleanTitle && cleanSubtitle ? 15 * scaleFactor : 0;
+      const boxH =
+        padY * 2 +
+        (cleanTitle ? 17 * scaleFactor : 0) +
+        (cleanSubtitle ? 11 * scaleFactor : 0) +
+        (cleanTitle && cleanSubtitle ? 4 * scaleFactor : 0);
+      const inset = 12 * scaleFactor;
+      const bx = mapX + inset;
+      const by = mapY + inset;
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+      ctx.lineWidth = Math.max(0.9, 0.8 * scaleFactor);
+      ctx.strokeRect(bx, by, boxW, boxH);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      let ty = by + padY;
+      if (cleanTitle) {
+        ctx.fillStyle = '#0f172a';
+        ctx.font = titleFont;
+        ctx.fillText(cleanTitle, bx + padX, ty, boxW - padX * 2);
+        ty += lineGap + 6 * scaleFactor;
+      }
+      if (cleanSubtitle) {
+        ctx.fillStyle = '#475569';
+        ctx.font = subFont;
+        ctx.fillText(cleanSubtitle, bx + padX, ty, boxW - padX * 2);
+      }
+    } else {
+      const tx =
+        titlePos === 'header-center'
+          ? mapX + mapW * 0.5
+          : titlePos === 'header-right'
+          ? headerRightAvailableX
+          : headerLeftX;
+      ctx.textAlign =
+        titlePos === 'header-center'
+          ? 'center'
+          : titlePos === 'header-right'
+          ? 'right'
+          : 'left';
+      ctx.textBaseline = 'alphabetic';
+
+      if (cleanTitle) {
+        ctx.fillStyle = '#0f172a';
+        ctx.font = titleFont;
+        ctx.fillText(cleanTitle, tx, mapY - (cleanSubtitle ? 22 : 12) * scaleFactor);
+      }
+      if (cleanSubtitle) {
+        ctx.fillStyle = '#475569';
+        ctx.font = subFont;
+        ctx.fillText(cleanSubtitle, tx, mapY - 9 * scaleFactor);
+      }
+    }
     ctx.restore();
   }
 
   // Footer Marginalia (Scale Bar, North Arrow, Projection Metadata, Legend)
   const footerTop = mapY + mapH + (config.showGraticule ? 21 * scaleFactor : 10 * scaleFactor);
+  const northArrowReserve = config.showNorthArrow ? 42 * scaleFactor : 0;
 
-  // Left: Calibrated Scale Bar in selected display unit system (Imperial or Metric)
+  // Calibrated Scale Bar in selected display unit system (shifts right if marginalia is footer-left)
   if (config.showScaleBar) {
     ctx.save();
     const maxBarPx = Math.min(mapW * 0.34, 240 * scaleFactor);
@@ -913,6 +1084,10 @@ export async function renderPrintSheetCanvas(
     const barPx = (chosen.meters / (0.0254 * config.scaleDenominator)) * effectiveDpi;
     const barH = 6.5 * scaleFactor;
     const segments = 4;
+    const barStartX =
+      marginaliaPos === 'footer-left'
+        ? mapX + mapW - northArrowReserve - barPx
+        : mapX;
 
     // Parse half-length label neatly
     const labelMatch = chosen.label.match(/^([\d,.]+)\s*(.+)$/);
@@ -926,16 +1101,16 @@ export async function renderPrintSheetCanvas(
     ctx.fillStyle = '#0f172a';
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.fillText('0', mapX, footerTop + 9 * scaleFactor);
+    ctx.fillText('0', barStartX, footerTop + 9 * scaleFactor);
     if (halfLabel) {
       ctx.textAlign = 'center';
-      ctx.fillText(halfLabel, mapX + barPx / 2, footerTop + 9 * scaleFactor);
+      ctx.fillText(halfLabel, barStartX + barPx / 2, footerTop + 9 * scaleFactor);
     }
     ctx.textAlign = 'right';
-    ctx.fillText(chosen.label, mapX + barPx, footerTop + 9 * scaleFactor);
+    ctx.fillText(chosen.label, barStartX + barPx, footerTop + 9 * scaleFactor);
 
     for (let s = 0; s < segments; s++) {
-      const sx = mapX + (s / segments) * barPx;
+      const sx = barStartX + (s / segments) * barPx;
       const sw = barPx / segments;
       ctx.fillStyle = s % 2 === 0 ? '#0f172a' : '#ffffff';
       ctx.fillRect(sx, footerTop + 11 * scaleFactor, sw, barH);
@@ -946,49 +1121,43 @@ export async function renderPrintSheetCanvas(
 
     ctx.fillStyle = '#475569';
     ctx.font = `500 ${Math.round(7 * scaleFactor)}px "IBM Plex Mono", monospace`;
-    ctx.textAlign = 'left';
+    ctx.textAlign = marginaliaPos === 'footer-left' ? 'right' : 'left';
     ctx.textBaseline = 'top';
     ctx.fillText(
       `${verbalScale} (${isImperial ? 'Imperial' : 'Metric'})`,
-      mapX,
+      marginaliaPos === 'footer-left' ? barStartX + barPx : barStartX,
       footerTop + 11 * scaleFactor + barH + 3.5 * scaleFactor
     );
     ctx.restore();
   }
 
-  // Center: Selected CRS Projection & Source Metadata + Optional Active Layer Legend
+  // Footer Projection & Source Metadata + Optional Active Layer Legend
   ctx.save();
   const centerX = mapX + mapW * 0.5;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillStyle = '#0f172a';
-  ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
-  const crsUnitBadge = crs.isGeographic ? 'Deg' : projUnitSuffix;
-  const crsShortName = crs.name.length > 42 ? `${crs.name.slice(0, 41)}…` : crs.name;
-  ctx.fillText(
-    `1:${config.scaleDenominator.toLocaleString()}  ·  ${crsShortName} (${crs.code}, ${crsUnitBadge})  ·  ${baseLayer.name}`,
-    centerX,
-    footerTop + 4 * scaleFactor
-  );
+  const footerMarginaliaX =
+    marginaliaPos === 'footer-left'
+      ? mapX
+      : marginaliaPos === 'footer-right'
+      ? mapX + mapW - northArrowReserve
+      : centerX;
+  const footerAlign: CanvasTextAlign =
+    marginaliaPos === 'footer-left'
+      ? 'left'
+      : marginaliaPos === 'footer-right'
+      ? 'right'
+      : 'center';
 
-  let centerText = `Center ${formatCoord(config.center.lat, 'lat')}, ${formatCoord(config.center.lng, 'lng')}`;
-  if (!crs.isGeographic && projConverter) {
-    try {
-      const [ce, cn] = projConverter.forward([config.center.lng, config.center.lat]);
-      if (Number.isFinite(ce) && Number.isFinite(cn)) {
-        centerText = `Center E ${Math.round(ce * projUnitScale).toLocaleString()} ${projUnitSuffix}, N ${Math.round(cn * projUnitScale).toLocaleString()} ${projUnitSuffix}`;
-      }
-    } catch {
-      // keep geographic center fallback
-    }
+  if (marginaliaPos !== 'header-right') {
+    ctx.textAlign = footerAlign;
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.fillText(marginaliaLine1, footerMarginaliaX, footerTop + 4 * scaleFactor);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
+    ctx.fillText(marginaliaLine2, footerMarginaliaX, footerTop + 17 * scaleFactor);
   }
-  ctx.fillStyle = '#64748b';
-  ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
-  ctx.fillText(
-    `${baseLayer.attribution}  ·  ${centerText}`,
-    centerX,
-    footerTop + 17 * scaleFactor
-  );
 
   if (config.showLegend) {
     const activeVecs = vectorLayers.filter((v) => v.visible).slice(0, 4);
@@ -1000,8 +1169,18 @@ export async function renderPrintSheetCanvas(
         totalW += w;
         return { layer: v, w };
       });
-      let curX = centerX - totalW / 2;
-      const ly = footerTop + 31 * scaleFactor;
+      const legendStartX =
+        marginaliaPos === 'footer-left'
+          ? mapX
+          : marginaliaPos === 'footer-right'
+          ? mapX + mapW - northArrowReserve - totalW
+          : centerX - totalW / 2;
+      let curX = legendStartX;
+      const ly =
+        marginaliaPos === 'header-right'
+          ? footerTop + 12 * scaleFactor
+          : footerTop + 31 * scaleFactor;
+      ctx.textBaseline = 'top';
       for (const item of items) {
         ctx.strokeStyle = item.layer.color;
         ctx.lineWidth = 2.2 * scaleFactor;
@@ -1553,6 +1732,7 @@ export async function exportKmzImagery(options: {
   tileSet?: DownloadedTileSet;
   burnRasters?: RasterOverlay[];
   burnVectors?: VectorLayer[];
+  includeContourLabels?: boolean;
   signal?: AbortSignal;
   onProgress?: (pct: number, msg: string) => void;
 }): Promise<KmzExportResult> {
@@ -1564,6 +1744,7 @@ export async function exportKmzImagery(options: {
     tileSet,
     burnRasters = [],
     burnVectors,
+    includeContourLabels = true,
     signal,
     onProgress,
   } = options;
@@ -1755,7 +1936,8 @@ export async function exportKmzImagery(options: {
         targetW,
         targetH,
         zoom,
-        1
+        1,
+        includeContourLabels
       );
     }
 

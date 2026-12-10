@@ -127,6 +127,198 @@ class IndexedDBTileLayer extends L.GridLayer {
   }
 }
 
+interface ProjectedContourSample {
+  x: number;
+  y: number;
+  lat: number;
+  lng: number;
+}
+
+function samplePointAtArcDistance(
+  coords: [number, number][],
+  pts: L.Point[],
+  cumLen: number[],
+  dist: number
+): ProjectedContourSample {
+  const total = cumLen[cumLen.length - 1];
+  const clamped = Math.max(0, Math.min(total, dist));
+  let lo = 0;
+  let hi = cumLen.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cumLen[mid] <= clamped) lo = mid;
+    else hi = mid;
+  }
+  const segLen = cumLen[hi] - cumLen[lo];
+  const t = segLen > 1e-6 ? (clamped - cumLen[lo]) / segLen : 0;
+  const p0 = pts[lo];
+  const p1 = pts[hi];
+  const c0 = coords[lo];
+  const c1 = coords[hi];
+  return {
+    x: p0.x + (p1.x - p0.x) * t,
+    y: p0.y + (p1.y - p0.y) * t,
+    lng: c0[0] + (c1[0] - c0[0]) * t,
+    lat: c0[1] + (c1[1] - c0[1]) * t,
+  };
+}
+
+function rebuildContourLabels(map: L.Map, group: L.LayerGroup, layers: VectorLayer[]): void {
+  group.clearLayers();
+
+  const contourLayers = layers.filter(
+    (l) => l.visible && l.kind === 'contours' && l.showLabels !== false
+  );
+  if (contourLayers.length === 0) return;
+
+  const size = map.getSize();
+  if (size.x < 40 || size.y < 40) return;
+
+  const zoom = map.getZoom();
+  // Smooth zoom-scaled font size: ~8.5px at z11 up to 16px at z20+
+  const fontSize = Math.round(Math.max(8.5, Math.min(16, 8.5 + (zoom - 11) * 0.85)) * 10) / 10;
+  const minLineScreenPx = Math.max(52, fontSize * 5.2);
+  const labelRepeatPx = Math.max(210, fontSize * 20);
+  const minCollisionPx = Math.max(58, fontSize * 5.2);
+  const tangentWindowPx = Math.min(20, Math.max(9, fontSize * 1.35));
+  const marginPx = 22;
+  const maxLabelsPerView = 180;
+
+  const paddedBounds = map.getBounds().pad(0.08);
+  const south = paddedBounds.getSouth();
+  const north = paddedBounds.getNorth();
+  const west = paddedBounds.getWest();
+  const east = paddedBounds.getEast();
+
+  const placed: Array<{ x: number; y: number }> = [];
+
+  for (const layer of contourLayers) {
+    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(layer.color) ? layer.color : '#9A4A22';
+    const opacity = Math.max(0.25, Math.min(1, layer.opacity));
+
+    for (const feature of layer.geojson.features) {
+      if (placed.length >= maxLabelsPerView) break;
+      const geom = feature.geometry;
+      if (!geom) continue;
+      const props = (feature.properties || {}) as Record<string, unknown>;
+      if (!props.isIndex || props.elevation === undefined) continue;
+
+      const elevNum = Number(props.elevation);
+      if (!Number.isFinite(elevNum)) continue;
+      const elevText = Number.isInteger(elevNum)
+        ? String(elevNum)
+        : String(Math.round(elevNum * 10) / 10);
+
+      const lineList: [number, number][][] =
+        geom.type === 'LineString'
+          ? [geom.coordinates as [number, number][]]
+          : geom.type === 'MultiLineString'
+          ? (geom.coordinates as [number, number][][])
+          : [];
+
+      for (const coords of lineList) {
+        if (placed.length >= maxLabelsPerView) break;
+        if (coords.length < 3) continue;
+
+        // Quick geographic rejection against visible viewport
+        let minLat = Infinity;
+        let maxLat = -Infinity;
+        let minLng = Infinity;
+        let maxLng = -Infinity;
+        for (let i = 0; i < coords.length; i++) {
+          const lng = coords[i][0];
+          const lat = coords[i][1];
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+          if (lng < minLng) minLng = lng;
+          if (lng > maxLng) maxLng = lng;
+        }
+        if (maxLat < south || minLat > north || maxLng < west || minLng > east) {
+          continue;
+        }
+
+        const pts: L.Point[] = new Array(coords.length);
+        const cumLen: number[] = new Array(coords.length);
+        pts[0] = map.latLngToContainerPoint([coords[0][1], coords[0][0]]);
+        cumLen[0] = 0;
+        for (let i = 1; i < coords.length; i++) {
+          const p = map.latLngToContainerPoint([coords[i][1], coords[i][0]]);
+          pts[i] = p;
+          cumLen[i] = cumLen[i - 1] + Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+        }
+
+        const totalLen = cumLen[cumLen.length - 1];
+        if (totalLen < minLineScreenPx) continue;
+
+        const targetDists: number[] = [];
+        if (totalLen < labelRepeatPx * 1.35) {
+          targetDists.push(totalLen * 0.5);
+        } else {
+          for (
+            let d = labelRepeatPx * 0.45;
+            d <= totalLen - labelRepeatPx * 0.35;
+            d += labelRepeatPx
+          ) {
+            targetDists.push(d);
+          }
+        }
+
+        for (const dist of targetDists) {
+          if (placed.length >= maxLabelsPerView) break;
+          const mid = samplePointAtArcDistance(coords, pts, cumLen, dist);
+          if (
+            mid.x < marginPx ||
+            mid.x > size.x - marginPx ||
+            mid.y < marginPx ||
+            mid.y > size.y - marginPx
+          ) {
+            continue;
+          }
+
+          const prev = samplePointAtArcDistance(coords, pts, cumLen, dist - tangentWindowPx);
+          const next = samplePointAtArcDistance(coords, pts, cumLen, dist + tangentWindowPx);
+
+          // Skip tight hairpin bends where the label wouldn't follow the line cleanly
+          const v1x = mid.x - prev.x;
+          const v1y = mid.y - prev.y;
+          const v2x = next.x - mid.x;
+          const v2y = next.y - mid.y;
+          const l1 = Math.hypot(v1x, v1y);
+          const l2 = Math.hypot(v2x, v2y);
+          if (l1 < 3 || l2 < 3) continue;
+          const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+          if (dot < 0.35) continue;
+
+          if (placed.some((p) => Math.hypot(p.x - mid.x, p.y - mid.y) < minCollisionPx)) {
+            continue;
+          }
+
+          let angleRad = Math.atan2(next.y - prev.y, next.x - prev.x);
+          if (angleRad > Math.PI / 2) angleRad -= Math.PI;
+          if (angleRad < -Math.PI / 2) angleRad += Math.PI;
+          const angleDeg = (angleRad * 180) / Math.PI;
+
+          placed.push({ x: mid.x, y: mid.y });
+
+          const icon = L.divIcon({
+            className: 'contour-index-label-icon',
+            html: `<span class="contour-index-label-text" style="position:absolute;left:0;top:0;transform:translate(-50%,-50%) rotate(${angleDeg.toFixed(1)}deg);font-size:${fontSize.toFixed(1)}px;color:${safeColor};opacity:${opacity.toFixed(2)};">${elevText}</span>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          });
+
+          L.marker([mid.lat, mid.lng], {
+            icon,
+            interactive: false,
+            keyboard: false,
+            zIndexOffset: 250,
+          }).addTo(group);
+        }
+      }
+    }
+  }
+}
+
 export function MapViewport({
   baseLayer,
   baseOpacity,
@@ -149,6 +341,7 @@ export function MapViewport({
   const rasterLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
   const offlineLayersRef = useRef<Map<string, L.GridLayer>>(new Map());
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
+  const contourLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const printGroupRef = useRef<L.LayerGroup | null>(null);
   const aoiGroupRef = useRef<L.LayerGroup | null>(null);
   const draftGroupRef = useRef<L.LayerGroup | null>(null);
@@ -182,6 +375,8 @@ export function MapViewport({
   onViewportRef.current = onViewportChange;
   const onUpdatePrintCenterRef = useRef(onUpdatePrintCenter);
   onUpdatePrintCenterRef.current = onUpdatePrintCenter;
+  const vectorLayersRef = useRef(vectorLayers);
+  vectorLayersRef.current = vectorLayers;
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -199,6 +394,7 @@ export function MapViewport({
 
     map.attributionControl.setPrefix('');
     vectorGroupRef.current = L.layerGroup().addTo(map);
+    contourLabelGroupRef.current = L.layerGroup().addTo(map);
     aoiGroupRef.current = L.layerGroup().addTo(map);
     printGroupRef.current = L.layerGroup().addTo(map);
     draftGroupRef.current = L.layerGroup().addTo(map);
@@ -208,6 +404,9 @@ export function MapViewport({
       const b = map.getBounds();
       const z = map.getZoom();
       setMapZoom(z);
+      if (contourLabelGroupRef.current) {
+        rebuildContourLabels(map, contourLabelGroupRef.current, vectorLayersRef.current);
+      }
       onViewportRef.current({
         center: { lat: c.lat, lng: c.lng },
         zoom: z,
@@ -220,7 +419,7 @@ export function MapViewport({
       });
     };
 
-    map.on('moveend zoomend', emitViewport);
+    map.on('moveend zoomend resize', emitViewport);
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       setCursorCoords({ lat: e.latlng.lat, lng: e.latlng.lng });
     });
@@ -493,7 +692,10 @@ export function MapViewport({
             opacity: raster.opacity,
             zIndex: 25,
             minZoom: 1,
-            maxNativeZoom: 20,
+            maxNativeZoom:
+              raster.kind === 'mbtiles' && typeof raster.maxZoom === 'number'
+                ? Math.max(1, Math.min(20, raster.maxZoom))
+                : 20,
             maxZoom: 23,
             bounds: L.latLngBounds(
               [raster.bounds.south, raster.bounds.west],
@@ -666,6 +868,10 @@ export function MapViewport({
         },
       });
       geoLayer.addTo(group);
+    }
+
+    if (mapRef.current && contourLabelGroupRef.current) {
+      rebuildContourLabels(mapRef.current, contourLabelGroupRef.current, vectorLayers);
     }
   }, [vectorLayers, printConfig.unitSystem]);
 

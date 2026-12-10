@@ -62,11 +62,12 @@ export function DxfExportModal({ layer, onClose, onExportSuccess }: DxfExportMod
     return { lat: (b.north + b.south) / 2, lng: (b.east + b.west) / 2 };
   }, [layer]);
 
-  // Set sensible default linear unit matching contour layer units when opening modal
+  // Set sensible defaults matching contour layer units & label setting when opening modal
   useEffect(() => {
     if (!layer) return;
     if (layer.meta?.units === 'm') setLinearUnit('meters');
     else setLinearUnit('us-ft');
+    setIncludeLabels(layer.showLabels !== false);
   }, [layer]);
 
   // Find NAD83 & NAD27 systems whose official EPSG bounding box covers this layer

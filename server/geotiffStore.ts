@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fromFile, type GeoTIFF, type GeoTIFFImage } from 'geotiff';
 import proj4 from 'proj4';
 import sharp, { type OverlayOptions, type Sharp } from 'sharp';
@@ -27,8 +28,8 @@ const epsgAll = require('epsg-index/all.json') as Record<
 
 const RASTER_DIR = path.join(os.tmpdir(), 'topopress_rasters');
 const INDEX_FILE = path.join(RASTER_DIR, 'index.json');
-const MAX_RASTER_COUNT = 12;
-const MAX_RASTER_BYTES = 200 * 1024 * 1024; // 200 MB per GeoTIFF
+const MAX_RASTER_COUNT = 16;
+const MAX_RASTER_BYTES = 200 * 1024 * 1024; // 200 MB per imagery file
 const MAX_INMEM_PIXELS = 4096 * 4096;
 const OVERVIEW_MAX_DIM = 3072;
 const WORLD_HALF_MERC = 20037508.342789244;
@@ -37,8 +38,11 @@ const EPSG_3857_PROJ =
   '+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs';
 const EPSG_4326_PROJ = '+proj=longlat +datum=WGS84 +no_defs';
 
+export type RasterOverlayKind = 'geotiff' | 'mbtiles';
+
 export interface RasterOverlayMeta {
   id: string;
+  kind: RasterOverlayKind;
   name: string;
   filename: string;
   sizeBytes: number;
@@ -49,6 +53,10 @@ export interface RasterOverlayMeta {
   crsName: string;
   bounds: { north: number; south: number; east: number; west: number };
   mercBounds: { minX: number; maxX: number; minY: number; maxY: number };
+  minZoom?: number;
+  maxZoom?: number;
+  tileCount?: number;
+  tileFormat?: string;
   createdAt: number;
 }
 
@@ -72,6 +80,7 @@ interface DecodedImageCache {
 const rasterRecords = new Map<string, StoredRasterRecord>();
 const decodedCache = new Map<string, DecodedImageCache>();
 const openTiffHandles = new Map<string, { tiff: GeoTIFF; image: GeoTIFFImage }>();
+const openMbtilesHandles = new Map<string, DatabaseSync>();
 const MAX_DECODED_CACHE = 4;
 
 function ensureRasterDir() {
@@ -106,7 +115,10 @@ function loadIndex() {
         isConfinedPath(rec.filePath) &&
         fs.existsSync(rec.filePath)
       ) {
-        rasterRecords.set(rec.id, rec);
+        rasterRecords.set(rec.id, {
+          ...rec,
+          kind: rec.kind === 'mbtiles' ? 'mbtiles' : 'geotiff',
+        });
       }
     }
   } catch {
@@ -119,6 +131,7 @@ loadIndex();
 function toPublicMeta(rec: StoredRasterRecord): RasterOverlayMeta {
   return {
     id: rec.id,
+    kind: rec.kind ?? 'geotiff',
     name: rec.name,
     filename: rec.filename,
     sizeBytes: rec.sizeBytes,
@@ -129,6 +142,10 @@ function toPublicMeta(rec: StoredRasterRecord): RasterOverlayMeta {
     crsName: rec.crsName,
     bounds: rec.bounds,
     mercBounds: rec.mercBounds,
+    minZoom: rec.minZoom,
+    maxZoom: rec.maxZoom,
+    tileCount: rec.tileCount,
+    tileFormat: rec.tileFormat,
     createdAt: rec.createdAt,
   };
 }
@@ -143,6 +160,13 @@ export function isValidTiffBuffer(buf: Buffer): boolean {
   const isLE = b0 === 0x49 && b1 === 0x49 && ((b2 === 0x2a && b3 === 0x00) || (b2 === 0x2b && b3 === 0x00));
   const isBE = b0 === 0x4d && b1 === 0x4d && ((b2 === 0x00 && b3 === 0x2a) || (b2 === 0x00 && b3 === 0x2b));
   return isLE || isBE;
+}
+
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii');
+
+export function isValidSqliteBuffer(buf: Buffer): boolean {
+  if (buf.length < SQLITE_MAGIC.length) return false;
+  return buf.subarray(0, SQLITE_MAGIC.length).equals(SQLITE_MAGIC);
 }
 
 function resolveGeoTiffCrs(
@@ -547,6 +571,7 @@ export async function ingestGeoTiffBuffer(
 
     const record: StoredRasterRecord = {
       id,
+      kind: 'geotiff',
       name: displayName,
       filename: cleanFilename,
       sizeBytes: buffer.length,
@@ -585,6 +610,249 @@ export async function ingestGeoTiffBuffer(
   }
 }
 
+function xyzTileToLngLat(x: number, y: number, z: number): { lng: number; lat: number } {
+  const n = 2 ** z;
+  const lng = (x / n) * 360 - 180;
+  const latRad = Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n)));
+  const lat = (latRad * 180) / Math.PI;
+  return { lng, lat };
+}
+
+function sniffTileFormat(data: Uint8Array | Buffer): string | null {
+  if (data.length < 4) return null;
+  if (data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'png';
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'jpg';
+  if (
+    data.length >= 12 &&
+    data[0] === 0x52 &&
+    data[1] === 0x49 &&
+    data[2] === 0x46 &&
+    data[3] === 0x46 &&
+    data[8] === 0x57 &&
+    data[9] === 0x45 &&
+    data[10] === 0x42 &&
+    data[11] === 0x50
+  ) {
+    return 'webp';
+  }
+  if (data[0] === 0x1f && data[1] === 0x8b) return 'pbf'; // gzipped vector tile
+  return null;
+}
+
+export async function ingestMbTilesBuffer(
+  buffer: Buffer,
+  originalFilename: string
+): Promise<RasterOverlayMeta> {
+  if (buffer.length === 0) {
+    throw new Error('Uploaded MBTiles file is empty.');
+  }
+  if (buffer.length > MAX_RASTER_BYTES) {
+    throw new Error('MBTiles file exceeds the 200 MB upload limit.');
+  }
+  if (!isValidSqliteBuffer(buffer)) {
+    throw new Error('File does not appear to be a valid SQLite MBTiles archive.');
+  }
+  if (rasterRecords.size >= MAX_RASTER_COUNT) {
+    throw new Error(`Maximum of ${MAX_RASTER_COUNT} imagery overlays reached. Remove an existing overlay first.`);
+  }
+
+  ensureRasterDir();
+  const id = crypto.randomBytes(12).toString('hex');
+  const filePath = path.join(RASTER_DIR, `${id}.mbtiles`);
+  if (!isConfinedPath(filePath)) {
+    throw new Error('Invalid storage path.');
+  }
+
+  fs.writeFileSync(filePath, buffer);
+  let db: DatabaseSync | null = null;
+
+  try {
+    db = new DatabaseSync(filePath, { readOnly: true });
+
+    const tilesTable = db
+      .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'tiles'")
+      .get() as { name?: string } | undefined;
+    if (!tilesTable?.name) {
+      throw new Error('SQLite file is missing the required MBTiles "tiles" table.');
+    }
+
+    const metaMap = new Map<string, string>();
+    const hasMetadata = db
+      .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = 'metadata'")
+      .get() as { name?: string } | undefined;
+    if (hasMetadata?.name) {
+      const rows = db.prepare('SELECT name, value FROM metadata').all() as Array<{
+        name?: unknown;
+        value?: unknown;
+      }>;
+      for (const r of rows) {
+        if (typeof r.name === 'string' && r.value !== null && r.value !== undefined) {
+          metaMap.set(r.name.toLowerCase(), String(r.value));
+        }
+      }
+    }
+
+    const stats = db
+      .prepare(
+        'SELECT COUNT(*) AS cnt, MIN(zoom_level) AS minZ, MAX(zoom_level) AS maxZ FROM tiles'
+      )
+      .get() as { cnt?: number; minZ?: number | null; maxZ?: number | null } | undefined;
+
+    const tileCount = Number(stats?.cnt ?? 0);
+    if (!Number.isFinite(tileCount) || tileCount <= 0) {
+      throw new Error('Uploaded MBTiles archive contains no imagery tiles.');
+    }
+
+    const minZoom = Number.isFinite(Number(stats?.minZ)) ? Number(stats!.minZ) : 0;
+    const maxZoom = Number.isFinite(Number(stats?.maxZ)) ? Number(stats!.maxZ) : minZoom;
+
+    // Inspect a sample tile to verify this is raster imagery (PNG/JPEG/WebP), not vector PBF
+    const sampleRow = db.prepare('SELECT tile_data FROM tiles LIMIT 1').get() as
+      | { tile_data?: Uint8Array }
+      | undefined;
+    const declaredFmt = (metaMap.get('format') || '').trim().toLowerCase();
+    const sniffedFmt = sampleRow?.tile_data ? sniffTileFormat(sampleRow.tile_data) : null;
+    if (declaredFmt === 'pbf' || declaredFmt === 'mvt' || sniffedFmt === 'pbf') {
+      throw new Error(
+        'This MBTiles file contains vector tiles (PBF/MVT). Please upload a raster imagery MBTiles file (PNG, JPEG, or WebP).'
+      );
+    }
+    const tileFormat = sniffedFmt || (declaredFmt === 'jpeg' ? 'jpg' : declaredFmt || 'png');
+
+    // Resolve geographic bounds from metadata or derive directly from tiles at maxZoom
+    let bounds: { north: number; south: number; east: number; west: number } | null = null;
+    const rawBounds = metaMap.get('bounds');
+    if (rawBounds) {
+      const parts = rawBounds.split(',').map((s) => Number(s.trim()));
+      if (parts.length === 4 && parts.every(Number.isFinite)) {
+        const [west, south, east, north] = parts;
+        if (east > west && north > south && west >= -180 && east <= 180 && south >= -90 && north <= 90) {
+          bounds = {
+            west: Math.max(-180, west),
+            south: Math.max(-85.05112878, south),
+            east: Math.min(180, east),
+            north: Math.min(85.05112878, north),
+          };
+        }
+      }
+    }
+
+    if (!bounds) {
+      const ext = db
+        .prepare(
+          'SELECT MIN(tile_column) AS minX, MAX(tile_column) AS maxX, MIN(tile_row) AS minTmsY, MAX(tile_row) AS maxTmsY FROM tiles WHERE zoom_level = ?'
+        )
+        .get(maxZoom) as
+        | { minX?: number; maxX?: number; minTmsY?: number; maxTmsY?: number }
+        | undefined;
+      if (
+        ext &&
+        Number.isFinite(ext.minX) &&
+        Number.isFinite(ext.maxX) &&
+        Number.isFinite(ext.minTmsY) &&
+        Number.isFinite(ext.maxTmsY)
+      ) {
+        const maxRow = 2 ** maxZoom - 1;
+        const minXyzY = maxRow - Number(ext.maxTmsY);
+        const maxXyzY = maxRow - Number(ext.minTmsY);
+        const nw = xyzTileToLngLat(Number(ext.minX), minXyzY, maxZoom);
+        const se = xyzTileToLngLat(Number(ext.maxX) + 1, maxXyzY + 1, maxZoom);
+        bounds = {
+          west: Math.max(-180, nw.lng),
+          north: Math.min(85.05112878, nw.lat),
+          east: Math.min(180, se.lng),
+          south: Math.max(-85.05112878, se.lat),
+        };
+      }
+    }
+
+    if (!bounds) {
+      throw new Error('Could not determine geographic bounds for this MBTiles archive.');
+    }
+
+    const toMerc = proj4(EPSG_4326_PROJ, EPSG_3857_PROJ);
+    const [minMercX, minMercY] = toMerc.forward([bounds.west, bounds.south]);
+    const [maxMercX, maxMercY] = toMerc.forward([bounds.east, bounds.north]);
+    const mercBounds = {
+      minX: Math.min(minMercX, maxMercX),
+      maxX: Math.max(minMercX, maxMercX),
+      minY: Math.min(minMercY, maxMercY),
+      maxY: Math.max(minMercY, maxMercY),
+    };
+
+    const cleanFilename = path
+      .basename(originalFilename || 'imagery.mbtiles')
+      .replace(/[^\w.\- ()]+/g, '_')
+      .slice(0, 120);
+    const metaName = (metaMap.get('name') || '').trim();
+    const displayName =
+      metaName || cleanFilename.replace(/\.mbtiles$/i, '') || 'MBTiles Imagery';
+
+    const record: StoredRasterRecord = {
+      id,
+      kind: 'mbtiles',
+      name: displayName,
+      filename: cleanFilename,
+      sizeBytes: buffer.length,
+      width: 256,
+      height: 256,
+      bands: 4,
+      crsCode: 'EPSG:3857',
+      crsName: 'Web Mercator (MBTiles)',
+      bounds,
+      mercBounds,
+      minZoom,
+      maxZoom,
+      tileCount,
+      tileFormat,
+      createdAt: Date.now(),
+      filePath,
+      proj4Def: EPSG_3857_PROJ,
+      nativeBbox: [mercBounds.minX, mercBounds.minY, mercBounds.maxX, mercBounds.maxY],
+      noData: null,
+      hasPalette: false,
+      scaleMin: 0,
+      scaleMax: 255,
+    };
+
+    rasterRecords.set(id, record);
+    openMbtilesHandles.set(id, db);
+    saveIndex();
+
+    return toPublicMeta(record);
+  } catch (err) {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export async function ingestImageryBuffer(
+  buffer: Buffer,
+  originalFilename: string
+): Promise<RasterOverlayMeta> {
+  const lower = (originalFilename || '').toLowerCase();
+  if (lower.endsWith('.mbtiles') || isValidSqliteBuffer(buffer)) {
+    return ingestMbTilesBuffer(buffer, originalFilename);
+  }
+  if (lower.endsWith('.tif') || lower.endsWith('.tiff') || lower.endsWith('.geotiff') || isValidTiffBuffer(buffer)) {
+    return ingestGeoTiffBuffer(buffer, originalFilename);
+  }
+  throw new Error(
+    'Unsupported imagery format. Please upload a GeoTIFF (.tif, .tiff) or raster MBTiles (.mbtiles) file.'
+  );
+}
+
 export function listRasterOverlays(): RasterOverlayMeta[] {
   return Array.from(rasterRecords.values())
     .sort((a, b) => b.createdAt - a.createdAt)
@@ -604,6 +872,15 @@ export function deleteRasterOverlay(id: string): boolean {
   rasterRecords.delete(id);
   decodedCache.delete(id);
   openTiffHandles.delete(id);
+  const openDb = openMbtilesHandles.get(id);
+  if (openDb) {
+    try {
+      openDb.close();
+    } catch {
+      // Ignore close error
+    }
+    openMbtilesHandles.delete(id);
+  }
   if (isConfinedPath(rec.filePath) && fs.existsSync(rec.filePath)) {
     try {
       fs.unlinkSync(rec.filePath);
@@ -632,9 +909,90 @@ function mercIntersects(
   return a.maxX > b.minX && a.minX < b.maxX && a.maxY > b.minY && a.minY < b.maxY;
 }
 
+function getOpenMbtiles(rec: StoredRasterRecord): DatabaseSync | null {
+  const existing = openMbtilesHandles.get(rec.id);
+  if (existing) return existing;
+  if (!isConfinedPath(rec.filePath) || !fs.existsSync(rec.filePath)) return null;
+  try {
+    const db = new DatabaseSync(rec.filePath, { readOnly: true });
+    openMbtilesHandles.set(rec.id, db);
+    return db;
+  } catch {
+    return null;
+  }
+}
+
+async function renderMbTilesTileRgba(
+  rec: StoredRasterRecord,
+  z: number,
+  x: number,
+  y: number,
+  clampedOpacity: number
+): Promise<Uint8ClampedArray | null> {
+  const db = getOpenMbtiles(rec);
+  if (!db) return null;
+
+  const stmt = db.prepare(
+    'SELECT tile_data FROM tiles WHERE zoom_level = ? AND tile_column = ? AND tile_row = ? LIMIT 1'
+  );
+
+  // 1) Try exact (z, x, tmsY)
+  const exactTmsY = 2 ** z - 1 - y;
+  const exactRow = stmt.get(z, x, exactTmsY) as { tile_data?: Uint8Array } | undefined;
+  let pipeline: Sharp | null = null;
+
+  if (exactRow?.tile_data && exactRow.tile_data.length > 0) {
+    pipeline = sharp(Buffer.from(exactRow.tile_data)).resize(256, 256, { fit: 'fill' });
+  } else {
+    // 2) Overzoom fallback: crop & upscale from highest available ancestor tile (up to 6 levels up)
+    const minSearchZ = Math.max(rec.minZoom ?? 0, z - 6);
+    const startZ = Math.min(z - 1, rec.maxZoom ?? z - 1);
+    for (let az = startZ; az >= minSearchZ; az--) {
+      const shift = z - az;
+      const factor = 2 ** shift;
+      const ax = Math.floor(x / factor);
+      const ay = Math.floor(y / factor);
+      const aTmsY = 2 ** az - 1 - ay;
+      const row = stmt.get(az, ax, aTmsY) as { tile_data?: Uint8Array } | undefined;
+      if (row?.tile_data && row.tile_data.length > 0) {
+        const srcBuf = Buffer.from(row.tile_data);
+        const meta = await sharp(srcBuf).metadata();
+        const srcW = meta.width || 256;
+        const srcH = meta.height || 256;
+        const subX = x - ax * factor;
+        const subY = y - ay * factor;
+        const left = Math.min(srcW - 1, Math.floor((subX / factor) * srcW));
+        const top = Math.min(srcH - 1, Math.floor((subY / factor) * srcH));
+        const width = Math.max(1, Math.min(srcW - left, Math.ceil(srcW / factor)));
+        const height = Math.max(1, Math.min(srcH - top, Math.ceil(srcH / factor)));
+        pipeline = sharp(srcBuf)
+          .extract({ left, top, width, height })
+          .resize(256, 256, { fit: 'fill', kernel: sharp.kernel.cubic });
+        break;
+      }
+    }
+  }
+
+  if (!pipeline) return null;
+
+  try {
+    const rawBuf = await pipeline.ensureAlpha().raw().toBuffer();
+    if (rawBuf.length !== 256 * 256 * 4) return null;
+    const out = new Uint8ClampedArray(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+    if (clampedOpacity < 0.999) {
+      for (let i = 3; i < out.length; i += 4) {
+        out[i] = Math.round(out[i] * clampedOpacity);
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Renders a geodetically reprojected 256x256 RGBA buffer for tile (z, x, y) from a stored GeoTIFF.
- * Returns null if the tile does not intersect the GeoTIFF or contains only transparent pixels.
+ * Renders a geodetically reprojected 256x256 RGBA buffer for tile (z, x, y) from a stored imagery overlay (GeoTIFF or MBTiles).
+ * Returns null if the tile does not intersect the overlay or contains only transparent pixels.
  */
 export async function renderRasterTileRgba(
   id: string,
@@ -654,6 +1012,10 @@ export async function renderRasterTileRgba(
 
   const clampedOpacity = Math.max(0, Math.min(1, opacity));
   if (clampedOpacity <= 0.001) return null;
+
+  if (rec.kind === 'mbtiles') {
+    return renderMbTilesTileRgba(rec, z, x, y, clampedOpacity);
+  }
 
   const [natMinX, natMinY, natMaxX, natMaxY] = rec.nativeBbox;
   const natSpanX = natMaxX - natMinX;

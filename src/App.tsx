@@ -135,10 +135,12 @@ export default function App() {
     customUnits: 'in',
     marginIn: 0.45,
     scaleDenominator: 24000,
-    dpi: 150,
+    dpi: 300,
     center: { lat: 39.8283, lng: -98.5795 },
     title: 'TopoPress Map',
     subtitle: 'Custom Scaled Topographic Sheet',
+    titlePosition: 'header-left',
+    marginaliaPosition: 'footer-center',
     unitSystem: 'imperial',
     crs: DEFAULT_WGS84_CRS,
     showLogo: Boolean(savedLogo),
@@ -149,6 +151,7 @@ export default function App() {
     showScaleBar: true,
     showNorthArrow: true,
     showLegend: true,
+    showContourLabels: true,
   });
 
   // Persist company logo preference safely in localStorage
@@ -182,6 +185,7 @@ export default function App() {
     maxZoom: 14,
     packageName: 'TopoPress Map',
     kmzBurnVectors: true,
+    kmzIncludeContourLabels: true,
     kmzZoom: 14,
     bakeRasters: true,
   });
@@ -191,17 +195,18 @@ export default function App() {
   const [exportError, setExportError] = useState<string | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
 
-  // Contour Generation Config (Defaults to USGS 3DEP 1m DEM)
+  // Contour Generation Config (Defaults to USGS 3DEP 1m DEM, Ultra 1m Native + Medium Clean Topo)
   const [contourConfig, setContourConfig] = useState<ContourConfig>({
     source: 'usgs-3dep-1m',
-    regionMode: 'print-frame',
+    regionMode: 'viewport',
     interval: 40,
     units: 'ft',
     indexEvery: 5,
-    gridSize: 400,
+    gridSize: 640,
     smoothIterations: 2,
     color: '#9A4A22',
     layerName: 'USGS 3DEP 1m Contours',
+    showLabels: true,
   });
   const [isGeneratingContours, setIsGeneratingContours] = useState(false);
   const [contourError, setContourError] = useState<string | null>(null);
@@ -275,7 +280,7 @@ export default function App() {
     setFlyToRequest({ bounds, id: Date.now() });
   }, []);
 
-  // --- GeoTIFF Imagery Overlay Management ---
+  // --- Imagery Overlay Management (GeoTIFF & MBTiles) ---
 
   const handleUploadGeoTiff = async (file: File) => {
     setIsUploadingRaster(true);
@@ -287,7 +292,7 @@ export default function App() {
       });
       const payload = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error((payload as { error?: string }).error || 'GeoTIFF upload failed.');
+        throw new Error((payload as { error?: string }).error || 'Imagery upload failed.');
       }
       const overlay: RasterOverlay = {
         ...(payload as Omit<RasterOverlay, 'visible' | 'opacity'>),
@@ -296,12 +301,17 @@ export default function App() {
       };
       setRasterOverlays((prev) => [overlay, ...prev]);
       handleZoomToBounds(overlay.bounds);
+      const kindLabel = overlay.kind === 'mbtiles' ? 'MBTiles' : 'GeoTIFF';
+      const detailLabel =
+        overlay.kind === 'mbtiles'
+          ? `z${overlay.minZoom ?? 0}–${overlay.maxZoom ?? 0}`
+          : overlay.crsCode;
       notify(
-        `Loaded GeoTIFF "${overlay.name}" (${overlay.crsCode}). It will bake into MBTiles, KMZ, and Print exports.`,
+        `Loaded ${kindLabel} "${overlay.name}" (${detailLabel}). It will bake into MBTiles, KMZ, and Print exports.`,
         'success'
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to upload GeoTIFF.', 'error');
+      notify(err instanceof Error ? err.message : 'Failed to upload imagery.', 'error');
     } finally {
       setIsUploadingRaster(false);
     }
@@ -322,7 +332,7 @@ export default function App() {
   const handleDeleteRasterOverlay = async (id: string) => {
     setRasterOverlays((prev) => prev.filter((r) => r.id !== id));
     await fetch(`/api/rasters/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
-    notify('Removed GeoTIFF imagery overlay.', 'info');
+    notify('Removed imagery overlay.', 'info');
   };
 
   // --- Downloaded Tile Set Management ---
@@ -394,7 +404,10 @@ export default function App() {
         burnRasters: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
-        burnVectors: vectorLayers.filter((v) => v.visible),
+        burnVectors: tileExportConfig.kmzBurnVectors
+          ? vectorLayers.filter((v) => v.visible)
+          : undefined,
+        includeContourLabels: tileExportConfig.kmzIncludeContourLabels,
         signal: controller.signal,
         onProgress: (pct, msg) => {
           setExportProgressPct(pct);
@@ -528,6 +541,7 @@ export default function App() {
         burnVectors: tileExportConfig.kmzBurnVectors
           ? vectorLayers.filter((v) => v.visible)
           : undefined,
+        includeContourLabels: tileExportConfig.kmzIncludeContourLabels,
         signal: controller.signal,
         onProgress: (pct, msg) => {
           setExportProgressPct(pct);
@@ -839,7 +853,7 @@ export default function App() {
 
   const handleUpdateVectorStyle = async (
     id: string,
-    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity'>>
+    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'showLabels'>>
   ) => {
     let updated: VectorLayer | null = null;
     setVectorLayers((prev) =>
@@ -862,9 +876,8 @@ export default function App() {
 
   const contourTargetBounds = useMemo((): BoundingBox | null => {
     if (contourConfig.regionMode === 'aoi') return aoiBounds;
-    if (contourConfig.regionMode === 'print-frame') return computePrintFrameBounds(printConfig);
     return viewportInfo.bounds;
-  }, [contourConfig.regionMode, aoiBounds, printConfig, viewportInfo.bounds]);
+  }, [contourConfig.regionMode, aoiBounds, viewportInfo.bounds]);
 
   const handleGenerateContours = async () => {
     if (!contourTargetBounds) return;
@@ -913,7 +926,7 @@ export default function App() {
         color: contourConfig.color,
         weight: 1.4,
         opacity: 0.9,
-        showLabels: true,
+        showLabels: contourConfig.showLabels,
         createdAt: Date.now(),
         meta: {
           source: stats.sourceLabel,
@@ -1068,9 +1081,6 @@ export default function App() {
                   aoiBounds={aoiBounds}
                   onSetAoiBounds={setAoiBounds}
                   onStartDrawAoi={() => setToolMode('select-aoi')}
-                  onUsePrintFrameAsAoi={() => {
-                    setAoiBounds(computePrintFrameBounds(printConfig));
-                  }}
                   onUseViewportAsAoi={() => {
                     setAoiBounds(viewportInfo.bounds);
                   }}
