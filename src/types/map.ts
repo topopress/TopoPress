@@ -248,7 +248,7 @@ export interface ContourConfig {
   regionMode: 'aoi' | 'viewport';
   interval: number;
   units: 'ft' | 'm';
-  indexEvery: number;
+  indexInterval: number;
   gridSize: number;
   smoothIterations: number;
   color: string;

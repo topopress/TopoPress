@@ -405,7 +405,11 @@ app.post('/api/elevation/contours', async (req, res) => {
   const allowedSources: ElevationSourceId[] = ['usgs-3dep-1m', 'usgs-3dep-1m-strict', 'terrarium-global'];
   const source: ElevationSourceId = allowedSources.includes(body.source) ? body.source : 'usgs-3dep-1m';
   const gridSize = Number(body.gridSize) || 400;
-  const indexEvery = Number(body.indexEvery) || 5;
+  const rawIndexInterval = Number(body.indexInterval);
+  const indexInterval =
+    Number.isFinite(rawIndexInterval) && rawIndexInterval > 0 ? rawIndexInterval : undefined;
+  const rawIndexEvery = Number(body.indexEvery);
+  const indexEvery = Number.isFinite(rawIndexEvery) && rawIndexEvery >= 1 ? rawIndexEvery : 5;
   const smoothIterations = Number(body.smoothIterations ?? 1);
 
   if (
@@ -444,6 +448,7 @@ app.post('/api/elevation/contours', async (req, res) => {
       units,
       source,
       gridSize,
+      indexInterval,
       indexEvery,
       smoothIterations,
     });

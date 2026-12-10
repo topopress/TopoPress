@@ -201,7 +201,7 @@ export default function App() {
     regionMode: 'viewport',
     interval: 40,
     units: 'ft',
-    indexEvery: 5,
+    indexInterval: 200,
     gridSize: 640,
     smoothIterations: 2,
     color: '#9A4A22',
@@ -897,7 +897,7 @@ export default function App() {
           units: contourConfig.units,
           source: contourConfig.source,
           gridSize: contourConfig.gridSize,
-          indexEvery: contourConfig.indexEvery,
+          indexInterval: contourConfig.indexInterval,
           smoothIterations: contourConfig.smoothIterations,
         }),
       });

@@ -12,7 +12,8 @@ export interface ContourRequest {
   units: 'ft' | 'm';
   source: ElevationSourceId;
   gridSize: number;
-  indexEvery: number;
+  indexInterval?: number;
+  indexEvery?: number;
   smoothIterations: number; // 0 = exact raw DEM, 1 = light, 2 = medium, 3 = heavy surface Gaussian
 }
 
@@ -798,7 +799,7 @@ function extractAllLevelsMercator(
 }
 
 export async function generateContours(req: ContourRequest): Promise<ContourResult> {
-  const { north, south, east, west, units, source, indexEvery, smoothIterations } = req;
+  const { north, south, east, west, units, source, indexInterval, indexEvery, smoothIterations } = req;
   const maxDim = Math.max(80, Math.min(800, Math.round(req.gridSize)));
 
   let grid: ElevationGrid;
@@ -913,7 +914,16 @@ export async function generateContours(req: ContourRequest): Promise<ContourResu
   const sortedSteps = Array.from(segmentsByStep.keys()).sort((a, b) => a - b);
   const features: ContourFeature[] = [];
   let indexCount = 0;
-  const idxEvery = Math.max(2, Math.min(10, Math.round(indexEvery)));
+  const fallbackIndexEvery =
+    typeof indexEvery === 'number' && Number.isFinite(indexEvery) && indexEvery >= 1
+      ? Math.round(indexEvery)
+      : 5;
+  const rawIndexInterval =
+    typeof indexInterval === 'number' && Number.isFinite(indexInterval) && indexInterval > 0
+      ? indexInterval
+      : intervalUsed * fallbackIndexEvery;
+  const indexIntervalUsed = Math.max(intervalUsed, rawIndexInterval);
+  const indexTol = Math.min(1e-4, intervalUsed * 0.01);
   const cellMerc = (grid.bbox[2] - grid.bbox[0]) / surfaceW;
   // Tight tolerance preserves smooth bicubic curvature and prevents chord crossings on steep 1 ft slopes
   const simplifyTol = cellMerc * 0.09;
@@ -925,7 +935,8 @@ export async function generateContours(req: ContourRequest): Promise<ContourResu
 
     const roundedLevel = Math.round(step * intervalUsed * 1000) / 1000;
     const polylines = stitchSegments(segments);
-    const isIndex = step % idxEvery === 0;
+    const nearestIndexElev = Math.round(roundedLevel / indexIntervalUsed) * indexIntervalUsed;
+    const isIndex = Math.abs(roundedLevel - nearestIndexElev) < indexTol;
     const elevMeters = units === 'ft' ? roundedLevel / METERS_TO_FEET : roundedLevel;
     const elevFeet = units === 'ft' ? roundedLevel : roundedLevel * METERS_TO_FEET;
 

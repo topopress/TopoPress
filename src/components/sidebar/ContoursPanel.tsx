@@ -1,4 +1,5 @@
 import { Download, Mountain, SquareDashed } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import type { BoundingBox, ContourConfig, ElevationSourceId } from '../../types/map';
 import { calculateAreaSqKm } from '../../utils/geo';
 
@@ -44,6 +45,29 @@ export function ContoursPanel({
 }: ContoursPanelProps) {
   const presets = config.units === 'ft' ? INTERVAL_PRESETS_FT : INTERVAL_PRESETS_M;
   const areaSqKm = targetBounds ? calculateAreaSqKm(targetBounds) : 0;
+
+  const [intervalText, setIntervalText] = useState(String(config.interval));
+  const [indexIntervalText, setIndexIntervalText] = useState(String(config.indexInterval));
+
+  useEffect(() => {
+    setIntervalText(String(config.interval));
+  }, [config.interval]);
+
+  useEffect(() => {
+    setIndexIntervalText(String(config.indexInterval));
+  }, [config.indexInterval]);
+
+  const computeDefaultIndex = (intervalVal: number) =>
+    Math.round(intervalVal * 5 * 1000) / 1000;
+
+  const applyInterval = (nextInterval: number, nextUnits?: 'ft' | 'm') => {
+    const clean = Math.max(0.25, Math.round(nextInterval * 1000) / 1000);
+    onChange({
+      ...(nextUnits ? { units: nextUnits } : {}),
+      interval: clean,
+      indexInterval: computeDefaultIndex(clean),
+    });
+  };
 
   return (
     <div className="p-4 space-y-5">
@@ -128,12 +152,7 @@ export function ContoursPanel({
               <button
                 key={u}
                 type="button"
-                onClick={() =>
-                  onChange({
-                    units: u,
-                    interval: u === 'ft' ? 20 : 5,
-                  })
-                }
+                onClick={() => applyInterval(u === 'ft' ? 20 : 5, u)}
                 className={`px-2.5 py-0.5 text-[11px] font-mono font-medium rounded transition-colors cursor-pointer ${
                   config.units === u
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -151,7 +170,7 @@ export function ContoursPanel({
             <button
               key={val}
               type="button"
-              onClick={() => onChange({ interval: val })}
+              onClick={() => applyInterval(val)}
               className={`py-1 text-xs font-mono tabular-nums font-medium rounded transition-colors cursor-pointer ${
                 config.interval === val
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -170,29 +189,64 @@ export function ContoursPanel({
             </label>
             <input
               type="number"
-              min={config.units === 'm' ? 0.25 : 0.5}
-              max={2000}
-              step={config.units === 'm' ? 0.25 : 0.5}
-              value={config.interval}
+              min={0.25}
+              max={5000}
+              step="any"
+              value={intervalText}
               onChange={(e) => {
-                const raw = Number(e.target.value);
-                if (Number.isFinite(raw) && raw > 0) {
-                  onChange({ interval: Math.max(0.25, raw) });
+                const text = e.target.value;
+                setIntervalText(text);
+                const raw = Number(text);
+                if (text.trim() !== '' && Number.isFinite(raw) && raw >= 0.25 && raw <= 5000) {
+                  onChange({
+                    interval: raw,
+                    indexInterval: computeDefaultIndex(raw),
+                  });
+                }
+              }}
+              onBlur={() => {
+                const raw = Number(intervalText);
+                if (!Number.isFinite(raw) || raw < 0.25) {
+                  setIntervalText(String(config.interval));
+                } else {
+                  const clamped = Math.min(5000, Math.max(0.25, raw));
+                  onChange({
+                    interval: clamped,
+                    indexInterval: computeDefaultIndex(clamped),
+                  });
+                  setIntervalText(String(clamped));
                 }
               }}
               className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-slate-500 mb-1">Index Every N Lines</label>
+            <label className="block text-[11px] text-slate-500 mb-1">
+              Index Interval ({config.units})
+            </label>
             <input
               type="number"
-              min={2}
-              max={10}
-              value={config.indexEvery}
-              onChange={(e) =>
-                onChange({ indexEvery: Math.max(2, Math.min(10, Number(e.target.value))) })
-              }
+              min={0.25}
+              step="any"
+              value={indexIntervalText}
+              onChange={(e) => {
+                const text = e.target.value;
+                setIndexIntervalText(text);
+                const raw = Number(text);
+                if (text.trim() !== '' && Number.isFinite(raw) && raw > 0) {
+                  onChange({ indexInterval: raw });
+                }
+              }}
+              onBlur={() => {
+                const raw = Number(indexIntervalText);
+                if (!Number.isFinite(raw) || raw <= 0) {
+                  setIndexIntervalText(String(config.indexInterval));
+                } else {
+                  const clean = Math.max(config.interval, raw);
+                  onChange({ indexInterval: clean });
+                  setIndexIntervalText(String(clean));
+                }
+              }}
               className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
             />
           </div>
