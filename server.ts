@@ -1,6 +1,7 @@
 import express from 'express';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import type http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -1013,27 +1014,69 @@ app.post('/api/elevation/sample', async (req, res) => {
   }
 });
 
-async function startServer() {
-  const PORT = 3000;
-  const distDir = path.resolve(__dirname, 'dist');
+export interface StartServerOptions {
+  port?: number;
+  host?: string;
+  distDir?: string;
+  production?: boolean;
+}
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+export interface StartedServer {
+  server: http.Server;
+  host: string;
+  port: number;
+  url: string;
+}
+
+let frontendMiddlewareMounted = false;
+
+export async function startServer(options: StartServerOptions = {}): Promise<StartedServer> {
+  const host = options.host ?? process.env.HOST ?? '0.0.0.0';
+  const requestedPort =
+    options.port !== undefined
+      ? options.port
+      : process.env.PORT !== undefined && process.env.PORT !== ''
+        ? Number(process.env.PORT)
+        : 3000;
+  const isProd = options.production ?? process.env.NODE_ENV === 'production';
+  const distDir = options.distDir ?? path.resolve(__dirname, 'dist');
+
+  if (!frontendMiddlewareMounted) {
+    if (!isProd) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+      frontendMiddlewareMounted = true;
+    } else if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+      frontendMiddlewareMounted = true;
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TopoPress server listening on http://0.0.0.0:${PORT}`);
+  return await new Promise<StartedServer>((resolve, reject) => {
+    const server = app.listen(requestedPort, host);
+    server.once('error', (err) => {
+      reject(err);
+    });
+    server.once('listening', () => {
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+      const url = `http://${host}:${actualPort}`;
+      console.log(`TopoPress server listening on ${url}`);
+      resolve({ server, host, port: actualPort, url });
+    });
   });
 }
 
-startServer();
+if (process.env.TOPOPRESS_EMBEDDED !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start TopoPress server:', err);
+    process.exit(1);
+  });
+}

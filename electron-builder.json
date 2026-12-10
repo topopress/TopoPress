@@ -1,0 +1,52 @@
+{
+  "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
+  "appId": "com.topopress.desktop",
+  "productName": "TopoPress",
+  "copyright": "Copyright © TopoPress",
+  "directories": {
+    "buildResources": "electron/resources",
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "dist-electron/**/*",
+    "electron/**/*",
+    "package.json",
+    "!**/node_modules/@types/**",
+    "!**/node_modules/vite/**",
+    "!**/node_modules/@vitejs/**",
+    "!**/node_modules/@tailwindcss/**",
+    "!**/node_modules/typescript/**",
+    "!**/*.map"
+  ],
+  "asar": true,
+  "asarUnpack": [
+    "**/node_modules/sharp/**/*",
+    "**/node_modules/@img/**/*"
+  ],
+  "npmRebuild": false,
+  "win": {
+    "icon": "electron/resources/icon.png",
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      },
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "portable": {
+    "artifactName": "TopoPress-${version}-Portable.exe"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "TopoPress",
+    "artifactName": "TopoPress-${version}-Setup.exe"
+  }
+}
