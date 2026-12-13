@@ -181,6 +181,136 @@ function fmtNum(n: number, decimals: number): string {
   return Number.isFinite(n) ? n.toFixed(decimals) : '0.000';
 }
 
+function sanitizeDxfText(value: unknown, maxLen = 240): string {
+  return String(value ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function sanitizeAppIdName(key: string): string {
+  const cleaned = sanitizeDxfText(key, 31)
+    .toUpperCase()
+    .replace(/[^A-Z0-9_$-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 31);
+  if (!cleaned || cleaned === 'ACAD') return '';
+  return cleaned;
+}
+
+function collectDxfAttributes(props: Record<string, unknown>): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  const seen = new Set<string>();
+
+  const push = (key: string, val: unknown) => {
+    if (val === null || val === undefined || val === '' || typeof val === 'object') return;
+    const cleanKey = sanitizeAppIdName(key);
+    const cleanVal = sanitizeDxfText(val, 240);
+    if (!cleanKey || !cleanVal) return;
+    const lower = cleanKey.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    out.push([cleanKey, cleanVal]);
+  };
+
+  if (props.owner !== undefined) push('OWNER', props.owner);
+  if (props.parcelId !== undefined) push('PARCEL_ID', props.parcelId);
+  if (props.acreage !== undefined && props.acreage !== null) push('ACREAGE', `${props.acreage} ac`);
+  if (props.siteAddress) push('SITE_ADDRESS', props.siteAddress);
+  if (props.mailingAddress) push('MAILING_ADDRESS', props.mailingAddress);
+  if (props.assessedValue !== undefined && props.assessedValue !== null) {
+    push('ASSESSED_VALUE', props.assessedValue);
+  }
+  if (props.landValue !== undefined && props.landValue !== null) push('LAND_VALUE', props.landValue);
+  if (props.improvementValue !== undefined && props.improvementValue !== null) {
+    push('IMPROVEMENT_VALUE', props.improvementValue);
+  }
+  if (props.landUse) push('LAND_USE', props.landUse);
+  if (props.subdivision) push('SUBDIVISION', props.subdivision);
+  if (props.legalDescription) push('LEGAL_DESC', props.legalDescription);
+  if (props.county) push('COUNTY', props.county);
+  if (props.state) push('STATE', props.state);
+  if (props.dataSource) push('GIS_SOURCE', props.dataSource);
+
+  const raw = props.rawAttributes;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      push(k, v);
+    }
+  }
+
+  for (const [k, v] of Object.entries(props)) {
+    if (
+      k === 'rawAttributes' ||
+      k === 'parcelUid' ||
+      k === 'acreageSource' ||
+      k === 'sourceScope' ||
+      k === 'parcelId' ||
+      k === 'owner' ||
+      k === 'acreage' ||
+      k === 'siteAddress' ||
+      k === 'mailingAddress' ||
+      k === 'assessedValue' ||
+      k === 'landValue' ||
+      k === 'improvementValue' ||
+      k === 'landUse' ||
+      k === 'subdivision' ||
+      k === 'legalDescription' ||
+      k === 'county' ||
+      k === 'state' ||
+      k === 'dataSource'
+    ) {
+      continue;
+    }
+    push(k, v);
+  }
+
+  return out;
+}
+
+function computePolygonCentroidAndSpan(pts: [number, number, number][]): {
+  cx: number;
+  cy: number;
+  spanX: number;
+  spanY: number;
+} {
+  let pMinX = Infinity;
+  let pMaxX = -Infinity;
+  let pMinY = Infinity;
+  let pMaxY = -Infinity;
+  for (const [x, y] of pts) {
+    if (x < pMinX) pMinX = x;
+    if (x > pMaxX) pMaxX = x;
+    if (y < pMinY) pMinY = y;
+    if (y > pMaxY) pMaxY = y;
+  }
+
+  let area2 = 0;
+  let cxSum = 0;
+  let cySum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[(i + 1) % pts.length];
+    const cross = x0 * y1 - x1 * y0;
+    area2 += cross;
+    cxSum += (x0 + x1) * cross;
+    cySum += (y0 + y1) * cross;
+  }
+
+  const bboxCx = (pMinX + pMaxX) / 2;
+  const bboxCy = (pMinY + pMaxY) / 2;
+  if (Math.abs(area2) < 1e-9) {
+    return { cx: bboxCx, cy: bboxCy, spanX: pMaxX - pMinX, spanY: pMaxY - pMinY };
+  }
+  const cx = cxSum / (3 * area2);
+  const cy = cySum / (3 * area2);
+  // Clamp centroid inside polygon bbox in case of extreme C-shaped concavity
+  const safeCx = Number.isFinite(cx) && cx >= pMinX && cx <= pMaxX ? cx : bboxCx;
+  const safeCy = Number.isFinite(cy) && cy >= pMinY && cy <= pMaxY ? cy : bboxCy;
+  return { cx: safeCx, cy: safeCy, spanX: pMaxX - pMinX, spanY: pMaxY - pMinY };
+}
+
 /**
  * Generates a clean, universally compliant AutoCAD R12 (AC1009) ASCII DXF.
  * Using standard POLYLINE + VERTEX + SEQEND with explicit 30 (Z) on every vertex AND
@@ -217,14 +347,41 @@ export function buildDxfString(options: DxfExportOptions): string {
     if (z > maxZ) maxZ = z;
   };
 
+  const blockLines: string[] = [];
   const entityLines: string[] = [];
+  const registeredAppIds = new Set<string>(['ACAD']);
   const labelEntries: Array<{ x: number; y: number; z: number; angleDeg: number; text: string }> = [];
+  const parcelOwnerLabels: Array<{
+    cx: number;
+    cy: number;
+    z: number;
+    spanX: number;
+    spanY: number;
+    ownerText: string;
+  }> = [];
+  let parcelBlockCounter = 0;
+
+  const appendXdata = (target: string[], xdataPairs?: Array<[string, string]>) => {
+    if (!xdataPairs || xdataPairs.length === 0) return;
+    let xdataBytes = 0;
+    const MAX_XDATA_BYTES = 14500;
+    for (const [appId, val] of xdataPairs) {
+      const entryCost = appId.length + val.length + 12;
+      if (xdataBytes + entryCost > MAX_XDATA_BYTES) break;
+      registeredAppIds.add(appId);
+      target.push('1001', appId, '1000', val);
+      xdataBytes += entryCost;
+    }
+  };
 
   const emitElevatedPolyline = (
     pts: [number, number, number][],
     headerZ: number,
     dxfLayer: string,
-    closed: boolean
+    closed: boolean,
+    xdataPairs?: Array<[string, string]>,
+    targetLines: string[] = entityLines,
+    offset?: { dx: number; dy: number }
   ) => {
     if (pts.length < 2) return;
     const wrapsToStart =
@@ -242,7 +399,7 @@ export function buildDxfString(options: DxfExportOptions): string {
     // Vertex flag 70: bit 32 = 3D polyline vertex (0 for 2D elevated polyline vertex)
     const vertexFlag = use3d ? 32 : 0;
 
-    entityLines.push(
+    targetLines.push(
       '0', 'POLYLINE',
       '8', dxfLayer,
       '66', '1',
@@ -253,19 +410,23 @@ export function buildDxfString(options: DxfExportOptions): string {
       '70', String(polyFlag)
     );
 
+    appendXdata(targetLines, xdataPairs);
+
+    const dx = offset?.dx ?? 0;
+    const dy = offset?.dy ?? 0;
     for (const [x, y, vz] of outPts) {
       trackExt(x, y, vz);
-      entityLines.push(
+      targetLines.push(
         '0', 'VERTEX',
         '8', dxfLayer,
-        '10', fmtNum(x, xyDecimals),
-        '20', fmtNum(y, xyDecimals),
+        '10', fmtNum(x - dx, xyDecimals),
+        '20', fmtNum(y - dy, xyDecimals),
         '30', fmtNum(vz, zDecimals),
         '70', String(vertexFlag)
       );
     }
 
-    entityLines.push('0', 'SEQEND', '8', dxfLayer);
+    targetLines.push('0', 'SEQEND', '8', dxfLayer);
   };
 
   const emitPoint = (x: number, y: number, z: number, dxfLayer: string) => {
@@ -296,13 +457,17 @@ export function buildDxfString(options: DxfExportOptions): string {
     if (!geom) continue;
     const props = (feature.properties || {}) as Record<string, unknown>;
     const isContour = layer.kind === 'contours';
+    const isParcel = layer.kind === 'parcels' || props.parcelId !== undefined;
     const isIndex = Boolean(props.isIndex);
     const fallbackZ = getElevationInUnit(props, linearUnit);
     const dxfLayer = isContour
       ? isIndex
         ? 'CONTOUR_INDEX'
         : 'CONTOUR_INTERMEDIATE'
+      : isParcel
+      ? 'PARCEL_BOUNDARIES'
       : 'VECTOR_FEATURES';
+    const xdataAttrs = isParcel ? collectDxfAttributes(props) : undefined;
 
     if (geom.type === 'Point') {
       const pt = projectCoord3d(geom.coordinates as number[], fallbackZ);
@@ -346,14 +511,142 @@ export function buildDxfString(options: DxfExportOptions): string {
         geom.type === 'Polygon'
           ? [geom.coordinates as number[][][]]
           : (geom.coordinates as number[][][][]);
+
+      const projectedRings: Array<{ pts: [number, number, number][]; isOuter: boolean }> = [];
+      let largestOuter: [number, number, number][] | null = null;
+      let largestSpan = -1;
+
       for (const poly of polys) {
-        const outer = poly[0];
-        if (!outer) continue;
-        const projected = outer
-          .map((c) => projectCoord3d(c, fallbackZ))
-          .filter((p): p is [number, number, number] => p !== null);
-        const headerZ = projected.length > 0 ? projected[0][2] : fallbackZ;
-        emitElevatedPolyline(projected, headerZ, dxfLayer, true);
+        for (let ringIdx = 0; ringIdx < poly.length; ringIdx++) {
+          const ring = poly[ringIdx];
+          if (!ring || ring.length < 3) continue;
+          const projected = ring
+            .map((c) => projectCoord3d(c, fallbackZ))
+            .filter((p): p is [number, number, number] => p !== null);
+          if (projected.length < 3) continue;
+          const isOuter = ringIdx === 0;
+          projectedRings.push({ pts: projected, isOuter });
+          if (isOuter) {
+            const info = computePolygonCentroidAndSpan(projected);
+            const areaProxy = info.spanX * info.spanY;
+            if (areaProxy > largestSpan) {
+              largestSpan = areaProxy;
+              largestOuter = projected;
+            }
+          }
+        }
+      }
+
+      if (isParcel && projectedRings.length > 0 && largestOuter) {
+        const { cx, cy, spanX, spanY } = computePolygonCentroidAndSpan(largestOuter);
+        const insertXStr = fmtNum(cx, xyDecimals);
+        const insertYStr = fmtNum(cy, xyDecimals);
+        const insertX = Number(insertXStr);
+        const insertY = Number(insertYStr);
+        const attrs = xdataAttrs ?? [];
+        const hasAttrs = attrs.length > 0;
+        const blockName = `PARCEL_${++parcelBlockCounter}`;
+        const attrHeight = crs.isGeographic
+          ? Math.max(1e-5, Math.min(spanX, spanY) * 0.04)
+          : linearUnit === 'us-ft'
+          ? 5.0
+          : 1.5;
+
+        // Define a parcel BLOCK containing the closed boundary polyline(s) and invisible ATTDEFs
+        // so selecting the parcel in AutoCAD / Civil 3D / Carlson / BricsCAD displays every attribute
+        // directly inside the Properties palette (Ctrl+1 -> Attributes) without cluttering the drawing.
+        blockLines.push(
+          '0', 'BLOCK',
+          '8', '0',
+          '2', blockName,
+          '70', hasAttrs ? '2' : '0',
+          '10', '0.0',
+          '20', '0.0',
+          '30', '0.0',
+          '3', blockName
+        );
+
+        for (const ringEntry of projectedRings) {
+          emitElevatedPolyline(
+            ringEntry.pts,
+            ringEntry.pts[0][2],
+            dxfLayer,
+            true,
+            ringEntry.isOuter ? attrs : undefined,
+            blockLines,
+            { dx: insertX, dy: insertY }
+          );
+        }
+
+        for (const [tag, val] of attrs) {
+          blockLines.push(
+            '0', 'ATTDEF',
+            '8', dxfLayer,
+            '10', '0.0',
+            '20', '0.0',
+            '30', fmtNum(fallbackZ, zDecimals),
+            '40', fmtNum(attrHeight, xyDecimals),
+            '1', val,
+            '7', 'STANDARD',
+            '3', tag,
+            '2', tag,
+            '70', '1'
+          );
+        }
+
+        blockLines.push('0', 'ENDBLK', '8', '0');
+
+        // Insert the parcel block at its exact projected centroid with invisible ATTRIBs (flag 70=1)
+        entityLines.push(
+          '0', 'INSERT',
+          '8', dxfLayer,
+          ...(hasAttrs ? ['66', '1'] : []),
+          '2', blockName,
+          '10', insertXStr,
+          '20', insertYStr,
+          '30', '0.0',
+          '41', '1.0',
+          '42', '1.0',
+          '43', '1.0',
+          '50', '0.0'
+        );
+        appendXdata(entityLines, attrs);
+
+        if (hasAttrs) {
+          for (const [tag, val] of attrs) {
+            entityLines.push(
+              '0', 'ATTRIB',
+              '8', dxfLayer,
+              '10', insertXStr,
+              '20', insertYStr,
+              '30', fmtNum(fallbackZ, zDecimals),
+              '40', fmtNum(attrHeight, xyDecimals),
+              '1', val,
+              '7', 'STANDARD',
+              '2', tag,
+              '70', '1'
+            );
+          }
+          entityLines.push('0', 'SEQEND', '8', dxfLayer);
+        }
+
+        if (includeLabels) {
+          const ownerStr = sanitizeDxfText(props.owner, 96);
+          if (ownerStr && ownerStr !== 'Not Listed in Public GIS') {
+            parcelOwnerLabels.push({
+              cx,
+              cy,
+              z: fallbackZ,
+              spanX,
+              spanY,
+              ownerText: ownerStr,
+            });
+          }
+        }
+      } else {
+        for (const ringEntry of projectedRings) {
+          emitElevatedPolyline(ringEntry.pts, ringEntry.pts[0][2], dxfLayer, true);
+        }
       }
     }
   }
@@ -387,6 +680,35 @@ export function buildDxfString(options: DxfExportOptions): string {
         '11', fmtNum(lbl.x, xyDecimals),
         '21', fmtNum(lbl.y, xyDecimals),
         '31', fmtNum(lbl.z, zDecimals)
+      );
+    }
+  }
+
+  // Emit a single TEXT object per parcel exclusively for the Owner attribute (on PARCEL_LABELS)
+  if (includeLabels && parcelOwnerLabels.length > 0 && Number.isFinite(minX)) {
+    const globalSpan = Math.max(maxX - minX, maxY - minY, 1);
+    for (const blk of parcelOwnerLabels) {
+      const localSpan = Math.max(Math.min(blk.spanX, blk.spanY), globalSpan * 0.02);
+      const baseH = crs.isGeographic
+        ? Math.min(globalSpan * 0.006, localSpan * 0.065)
+        : Math.max(
+            linearUnit === 'us-ft' ? 2.5 : 0.8,
+            Math.min(localSpan * 0.065, globalSpan * 0.012)
+          );
+      entityLines.push(
+        '0', 'TEXT',
+        '8', 'PARCEL_LABELS',
+        '10', fmtNum(blk.cx, xyDecimals),
+        '20', fmtNum(blk.cy, xyDecimals),
+        '30', fmtNum(blk.z, zDecimals),
+        '40', fmtNum(baseH, xyDecimals),
+        '1', blk.ownerText,
+        '50', '0.0',
+        '72', '1',
+        '73', '2',
+        '11', fmtNum(blk.cx, xyDecimals),
+        '21', fmtNum(blk.cy, xyDecimals),
+        '31', fmtNum(blk.z, zDecimals)
       );
     }
   }
@@ -433,12 +755,14 @@ export function buildDxfString(options: DxfExportOptions): string {
 
     '0', 'TABLE',
     '2', 'LAYER',
-    '70', '5',
+    '70', '7',
     ...buildR12Layer('0', 7),
     ...buildR12Layer('CONTOUR_INDEX', 34),
     ...buildR12Layer('CONTOUR_INTERMEDIATE', 42),
     ...buildR12Layer('CONTOUR_LABELS', 34),
     ...buildR12Layer('VECTOR_FEATURES', 5),
+    ...buildR12Layer('PARCEL_BOUNDARIES', 5),
+    ...buildR12Layer('PARCEL_LABELS', 7),
     '0', 'ENDTAB',
 
     '0', 'TABLE',
@@ -456,6 +780,17 @@ export function buildDxfString(options: DxfExportOptions): string {
     '4', '',
     '0', 'ENDTAB',
 
+    '0', 'TABLE',
+    '2', 'APPID',
+    '70', String(registeredAppIds.size),
+    ...Array.from(registeredAppIds).flatMap((appId) => ['0', 'APPID', '2', appId, '70', '0']),
+    '0', 'ENDTAB',
+
+    '0', 'ENDSEC',
+
+    '0', 'SECTION',
+    '2', 'BLOCKS',
+    ...blockLines,
     '0', 'ENDSEC',
 
     '0', 'SECTION',

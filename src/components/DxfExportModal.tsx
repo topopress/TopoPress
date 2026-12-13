@@ -252,7 +252,18 @@ export function DxfExportModal({ layer, onClose, onExportSuccess }: DxfExportMod
                   className="mt-0.5 accent-blue-700 cursor-pointer"
                 />
                 <span>
-                  Include index elevation <span className="font-mono">TEXT</span> labels
+                  {layer.kind === 'parcels' ? (
+                    <>
+                      Include parcel <span className="font-mono">Owner</span> text label
+                      <span className="block text-[10px] text-slate-500">
+                        All parcel attributes appear in the CAD Properties panel (Attributes) and as polyline XDATA
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      Include index elevation <span className="font-mono">TEXT</span> labels
+                    </>
+                  )}
                 </span>
               </label>
             </div>

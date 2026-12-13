@@ -12,6 +12,7 @@ const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'print', label: 'Print Layout' },
   { id: 'export', label: 'Tile Export' },
   { id: 'contours', label: 'Contours' },
+  { id: 'parcels', label: 'Parcels' },
 ];
 
 export function TopBar({

@@ -174,6 +174,167 @@ function hexToKmlAbgr(hex: string, opacity = 1): string {
   return `${a}${b}${g}${r}`;
 }
 
+function collectExportAttributes(
+  props: Record<string, unknown>
+): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  const seenLower = new Set<string>();
+
+  const pushAttr = (key: string, value: unknown) => {
+    if (value === null || value === undefined || value === '') return;
+    if (typeof value === 'object') return;
+    const str = String(value).trim();
+    if (!str) return;
+    const lower = key.toLowerCase();
+    if (seenLower.has(lower)) return;
+    seenLower.add(lower);
+    out.push([key, str]);
+  };
+
+  // Put key normalized parcel attributes first in a clean, readable order
+  if (props.parcelId !== undefined) pushAttr('Parcel_ID', props.parcelId);
+  if (props.owner !== undefined) pushAttr('Owner', props.owner);
+  if (props.acreage !== undefined && props.acreage !== null) {
+    pushAttr('Acreage', props.acreage);
+  }
+  if (props.siteAddress) pushAttr('Site_Address', props.siteAddress);
+  if (props.mailingAddress) pushAttr('Mailing_Address', props.mailingAddress);
+  if (props.assessedValue !== undefined && props.assessedValue !== null) {
+    pushAttr('Assessed_Value', props.assessedValue);
+  }
+  if (props.landValue !== undefined && props.landValue !== null) {
+    pushAttr('Land_Value', props.landValue);
+  }
+  if (props.improvementValue !== undefined && props.improvementValue !== null) {
+    pushAttr('Improvement_Value', props.improvementValue);
+  }
+  if (props.landUse) pushAttr('Land_Use', props.landUse);
+  if (props.subdivision) pushAttr('Subdivision', props.subdivision);
+  if (props.legalDescription) pushAttr('Legal_Description', props.legalDescription);
+  if (props.county) pushAttr('County', props.county);
+  if (props.state) pushAttr('State', props.state);
+  if (props.dataSource) pushAttr('GIS_Source', props.dataSource);
+
+  // Include all raw GIS attributes verbatim
+  const raw = props.rawAttributes;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      pushAttr(k, v);
+    }
+  }
+
+  // Include any other top-level primitive properties (non-internal)
+  for (const [k, v] of Object.entries(props)) {
+    if (
+      k === 'rawAttributes' ||
+      k === 'parcelUid' ||
+      k === 'acreageSource' ||
+      k === 'sourceScope' ||
+      k === 'parcelId' ||
+      k === 'owner' ||
+      k === 'acreage' ||
+      k === 'siteAddress' ||
+      k === 'mailingAddress' ||
+      k === 'assessedValue' ||
+      k === 'landValue' ||
+      k === 'improvementValue' ||
+      k === 'landUse' ||
+      k === 'subdivision' ||
+      k === 'legalDescription' ||
+      k === 'county' ||
+      k === 'state' ||
+      k === 'dataSource'
+    ) {
+      continue;
+    }
+    pushAttr(k, v);
+  }
+
+  return out;
+}
+
+function buildKmlPolygonXml(rings: [number, number][][]): string {
+  if (!rings[0] || rings[0].length < 3) return '';
+  const outerCoords = rings[0].map(([lng, lat]) => `${lng},${lat},0`).join(' ');
+  const innerXml = rings
+    .slice(1)
+    .filter((r) => r.length >= 3)
+    .map(
+      (r) =>
+        `<innerBoundaryIs><LinearRing><coordinates>${r
+          .map(([lng, lat]) => `${lng},${lat},0`)
+          .join(' ')}</coordinates></LinearRing></innerBoundaryIs>`
+    )
+    .join('');
+  return `<Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>${outerCoords}</coordinates></LinearRing></outerBoundaryIs>${innerXml}</Polygon>`;
+}
+
+export function buildParcelExportGeoJson(
+  features: GeoJsonFeature[]
+): GeoJsonFeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: features.map((f) => {
+      const props = (f.properties || {}) as Record<string, unknown>;
+      const raw =
+        props.rawAttributes && typeof props.rawAttributes === 'object'
+          ? (props.rawAttributes as Record<string, unknown>)
+          : {};
+      const cleanProps: Record<string, unknown> = {
+        ...raw,
+      };
+      // Include clean normalized fields alongside all raw GIS fields
+      const normalizedKeys = [
+        'parcelId',
+        'owner',
+        'acreage',
+        'siteAddress',
+        'mailingAddress',
+        'assessedValue',
+        'landValue',
+        'improvementValue',
+        'landUse',
+        'subdivision',
+        'legalDescription',
+        'county',
+        'state',
+        'dataSource',
+        'sourceScope',
+      ];
+      for (const k of normalizedKeys) {
+        if (props[k] !== undefined && props[k] !== null && props[k] !== '') {
+          cleanProps[k] = props[k];
+        }
+      }
+      return {
+        type: 'Feature',
+        properties: cleanProps,
+        geometry: f.geometry,
+      };
+    }),
+  };
+}
+
+function formatKmlAttrLabel(key: string): string {
+  return key.replace(/_/g, ' ').trim();
+}
+
+function buildKmlAttributeTableHtml(attrs: Array<[string, string]>): string {
+  const rows = attrs
+    .map(([k, v], idx) => {
+      const bg = idx % 2 === 0 ? '#ffffff' : '#f8fafc';
+      return `<tr style="background-color:${bg};"><td style="padding:5px 8px;border:1px solid #e2e8f0;font-weight:600;color:#334155;vertical-align:top;white-space:nowrap;">${escapeXml(
+        formatKmlAttrLabel(k)
+      )}</td><td style="padding:5px 8px;border:1px solid #e2e8f0;color:#0f172a;vertical-align:top;word-break:break-word;">${escapeXml(
+        v
+      )}</td></tr>`;
+    })
+    .join('');
+
+  const html = `<table border="0" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-family:Arial,Helvetica,sans-serif;font-size:12px;min-width:280px;max-width:480px;border:1px solid #cbd5e1;"><thead><tr style="background-color:#1e293b;color:#ffffff;"><th style="text-align:left;padding:6px 8px;border:1px solid #334155;">Attribute</th><th style="text-align:left;padding:6px 8px;border:1px solid #334155;">Value</th></tr></thead><tbody>${rows}</tbody></table>`;
+  return html.replaceAll(']]>', ']]]]><![CDATA[>');
+}
+
 export function geoJsonToKml(
   name: string,
   fc: GeoJsonFeatureCollection,
@@ -181,21 +342,45 @@ export function geoJsonToKml(
   width = 2
 ): string {
   const kmlColor = hexToKmlAbgr(color, 0.95);
+  const polyFillColor = hexToKmlAbgr(color, 0.22);
   const placemarks: string[] = [];
 
   for (const f of fc.features) {
-    const props = f.properties || {};
+    const props = (f.properties || {}) as Record<string, unknown>;
     const label =
-      props.elevation !== undefined
+      props.parcelId !== undefined
+        ? props.owner && props.owner !== 'Not Listed in Public GIS'
+          ? `${props.parcelId} — ${props.owner}`
+          : String(props.parcelId)
+        : props.elevation !== undefined
         ? `${props.elevation} ${props.units || 'ft'}`
         : String(props.name || 'Feature');
+
     const geom = f.geometry;
     if (!geom) continue;
+
+    const attrs = collectExportAttributes(props);
+    const extendedDataXml =
+      attrs.length > 0
+        ? `<ExtendedData>${attrs
+            .map(
+              ([k, v]) =>
+                `<Data name="${escapeXml(k)}"><displayName>${escapeXml(
+                  formatKmlAttrLabel(k)
+                )}</displayName><value>${escapeXml(v)}</value></Data>`
+            )
+            .join('')}</ExtendedData>`
+        : '';
+
+    const descriptionXml =
+      attrs.length > 0
+        ? `<description><![CDATA[${buildKmlAttributeTableHtml(attrs)}]]></description>`
+        : '';
 
     if (geom.type === 'Point') {
       const [lng, lat] = geom.coordinates as [number, number];
       placemarks.push(
-        `<Placemark><name>${escapeXml(label)}</name><Point><coordinates>${lng},${lat},0</coordinates></Point></Placemark>`
+        `<Placemark><name>${escapeXml(label)}</name>${descriptionXml}${extendedDataXml}<Point><coordinates>${lng},${lat},0</coordinates></Point></Placemark>`
       );
     } else if (geom.type === 'LineString') {
       const coords = (geom.coordinates as [number, number][])
@@ -203,14 +388,40 @@ export function geoJsonToKml(
         .join(' ');
       const lineWidth = props.isIndex ? width * 1.8 : width;
       placemarks.push(
-        `<Placemark><name>${escapeXml(label)}</name><Style><LineStyle><color>${kmlColor}</color><width>${lineWidth.toFixed(1)}</width></LineStyle></Style><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark>`
+        `<Placemark><name>${escapeXml(label)}</name>${descriptionXml}${extendedDataXml}<Style><LineStyle><color>${kmlColor}</color><width>${lineWidth.toFixed(1)}</width></LineStyle></Style><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark>`
       );
+    } else if (geom.type === 'MultiLineString') {
+      const lines = (geom.coordinates as [number, number][][])
+        .filter((ln) => ln.length >= 2)
+        .map(
+          (ln) =>
+            `<LineString><tessellate>1</tessellate><coordinates>${ln
+              .map(([lng, lat]) => `${lng},${lat},0`)
+              .join(' ')}</coordinates></LineString>`
+        )
+        .join('');
+      if (lines) {
+        placemarks.push(
+          `<Placemark><name>${escapeXml(label)}</name>${descriptionXml}${extendedDataXml}<Style><LineStyle><color>${kmlColor}</color><width>${width.toFixed(1)}</width></LineStyle></Style><MultiGeometry>${lines}</MultiGeometry></Placemark>`
+        );
+      }
     } else if (geom.type === 'Polygon') {
       const rings = geom.coordinates as [number, number][][];
-      if (rings[0]) {
-        const coords = rings[0].map(([lng, lat]) => `${lng},${lat},0`).join(' ');
+      const polyXml = buildKmlPolygonXml(rings);
+      if (polyXml) {
         placemarks.push(
-          `<Placemark><name>${escapeXml(label)}</name><Style><LineStyle><color>${kmlColor}</color><width>${width}</width></LineStyle><PolyStyle><color>${hexToKmlAbgr(color, 0.2)}</color></PolyStyle></Style><Polygon><outerBoundaryIs><LinearRing><coordinates>${coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>`
+          `<Placemark><name>${escapeXml(label)}</name>${descriptionXml}${extendedDataXml}<Style><LineStyle><color>${kmlColor}</color><width>${width.toFixed(1)}</width></LineStyle><PolyStyle><color>${polyFillColor}</color></PolyStyle></Style>${polyXml}</Placemark>`
+        );
+      }
+    } else if (geom.type === 'MultiPolygon') {
+      const polys = (geom.coordinates as [number, number][][][])
+        .map((rings) => buildKmlPolygonXml(rings))
+        .filter(Boolean);
+      if (polys.length > 0) {
+        const geomXml =
+          polys.length === 1 ? polys[0] : `<MultiGeometry>${polys.join('')}</MultiGeometry>`;
+        placemarks.push(
+          `<Placemark><name>${escapeXml(label)}</name>${descriptionXml}${extendedDataXml}<Style><LineStyle><color>${kmlColor}</color><width>${width.toFixed(1)}</width></LineStyle><PolyStyle><color>${polyFillColor}</color></PolyStyle></Style>${geomXml}</Placemark>`
         );
       }
     }

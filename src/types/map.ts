@@ -1,6 +1,12 @@
-export type WorkspaceTab = 'layers' | 'print' | 'export' | 'contours';
+export type WorkspaceTab = 'layers' | 'print' | 'export' | 'contours' | 'parcels';
 
-export type MapToolMode = 'pan' | 'select-aoi' | 'draw-marker' | 'draw-line' | 'draw-polygon';
+export type MapToolMode =
+  | 'pan'
+  | 'select-aoi'
+  | 'select-parcels'
+  | 'draw-marker'
+  | 'draw-line'
+  | 'draw-polygon';
 
 export interface BoundingBox {
   north: number;
@@ -134,7 +140,7 @@ export interface DownloadedTileSet {
   opacity: number;
 }
 
-export type VectorLayerKind = 'contours' | 'imported' | 'drawn';
+export type VectorLayerKind = 'contours' | 'imported' | 'drawn' | 'parcels';
 
 export interface GeoJsonFeature {
   type: 'Feature';
@@ -265,4 +271,62 @@ export interface TileExportConfig {
   kmzIncludeContourLabels: boolean;
   kmzZoom: number;
   bakeRasters: boolean;
+}
+
+export type ParcelSourceScope = 'county' | 'state' | 'custom';
+export type ParcelSourcePreference = 'auto' | 'state' | 'custom';
+
+export interface ParcelProperties {
+  parcelUid: string;
+  parcelId: string;
+  owner: string;
+  acreage: number | null;
+  acreageSource: 'attribute' | 'calculated' | null;
+  siteAddress: string;
+  mailingAddress: string;
+  assessedValue: number | null;
+  landValue: number | null;
+  improvementValue: number | null;
+  landUse: string;
+  legalDescription: string;
+  subdivision: string;
+  county: string;
+  state: string;
+  dataSource: string;
+  sourceScope: ParcelSourceScope;
+  rawAttributes: Record<string, string | number | boolean>;
+  [key: string]: unknown;
+}
+
+export interface ParcelFeature {
+  type: 'Feature';
+  properties: ParcelProperties;
+  geometry: {
+    type: 'Polygon' | 'MultiPolygon';
+    coordinates: number[][][] | number[][][][];
+  };
+}
+
+export interface ParcelQueryMeta {
+  jurisdiction: string;
+  countyName: string;
+  countyFips: string;
+  stateCode: string;
+  stateName: string;
+  sourceScope: ParcelSourceScope;
+  sourceName: string;
+  serviceUrl: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  featureCount: number;
+  exceededTransferLimit: boolean;
+}
+
+export interface ParcelLayerConfig {
+  enabled: boolean;
+  color: string;
+  opacity: number;
+  showLabels: boolean;
+  sourcePreference: ParcelSourcePreference;
+  customServiceUrl: string;
 }

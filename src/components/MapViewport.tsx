@@ -21,6 +21,8 @@ import type {
   DownloadedTileSet,
   GeoJsonFeature,
   MapToolMode,
+  ParcelFeature,
+  ParcelLayerConfig,
   PrintLayoutConfig,
   RasterOverlay,
   VectorLayer,
@@ -41,6 +43,13 @@ interface MapViewportProps {
   rasterOverlays: RasterOverlay[];
   downloadedTileSets: DownloadedTileSet[];
   vectorLayers: VectorLayer[];
+  parcelConfig: ParcelLayerConfig;
+  parcels: ParcelFeature[];
+  selectedParcelIds: Set<string>;
+  activeParcelId: string | null;
+  parcelMultiSelectMode: boolean;
+  onClickParcel: (parcel: ParcelFeature, toggleSelection: boolean) => void;
+  onBoxSelectParcels: (bounds: BoundingBox) => void;
   printConfig: PrintLayoutConfig;
   onUpdatePrintCenter: (center: { lat: number; lng: number }) => void;
   aoiBounds: BoundingBox | null;
@@ -325,6 +334,13 @@ export function MapViewport({
   rasterOverlays,
   downloadedTileSets,
   vectorLayers,
+  parcelConfig,
+  parcels,
+  selectedParcelIds,
+  activeParcelId,
+  parcelMultiSelectMode,
+  onClickParcel,
+  onBoxSelectParcels,
   printConfig,
   onUpdatePrintCenter,
   aoiBounds,
@@ -342,6 +358,8 @@ export function MapViewport({
   const offlineLayersRef = useRef<Map<string, L.GridLayer>>(new Map());
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
   const contourLabelGroupRef = useRef<L.LayerGroup | null>(null);
+  const parcelGroupRef = useRef<L.LayerGroup | null>(null);
+  const parcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const printGroupRef = useRef<L.LayerGroup | null>(null);
   const aoiGroupRef = useRef<L.LayerGroup | null>(null);
   const draftGroupRef = useRef<L.LayerGroup | null>(null);
@@ -377,6 +395,12 @@ export function MapViewport({
   onUpdatePrintCenterRef.current = onUpdatePrintCenter;
   const vectorLayersRef = useRef(vectorLayers);
   vectorLayersRef.current = vectorLayers;
+  const onClickParcelRef = useRef(onClickParcel);
+  onClickParcelRef.current = onClickParcel;
+  const onBoxSelectParcelsRef = useRef(onBoxSelectParcels);
+  onBoxSelectParcelsRef.current = onBoxSelectParcels;
+  const parcelMultiSelectRef = useRef(parcelMultiSelectMode);
+  parcelMultiSelectRef.current = parcelMultiSelectMode;
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -395,6 +419,8 @@ export function MapViewport({
     map.attributionControl.setPrefix('');
     vectorGroupRef.current = L.layerGroup().addTo(map);
     contourLabelGroupRef.current = L.layerGroup().addTo(map);
+    parcelGroupRef.current = L.layerGroup().addTo(map);
+    parcelLabelGroupRef.current = L.layerGroup().addTo(map);
     aoiGroupRef.current = L.layerGroup().addTo(map);
     printGroupRef.current = L.layerGroup().addTo(map);
     draftGroupRef.current = L.layerGroup().addTo(map);
@@ -424,24 +450,27 @@ export function MapViewport({
       setCursorCoords({ lat: e.latlng.lat, lng: e.latlng.lng });
     });
 
-    // AOI rectangle drag interaction
+    // AOI & Parcel Box-Select rectangle drag interaction
     let dragStart: L.LatLng | null = null;
+    let dragMode: 'select-aoi' | 'select-parcels' | null = null;
     let tempRect: L.Rectangle | null = null;
 
     map.on('mousedown', (e: L.LeafletMouseEvent) => {
-      if (toolModeRef.current !== 'select-aoi') return;
+      const mode = toolModeRef.current;
+      if (mode !== 'select-aoi' && mode !== 'select-parcels') return;
       map.dragging.disable();
       dragStart = e.latlng;
+      dragMode = mode;
       if (tempRect) {
         tempRect.remove();
         tempRect = null;
       }
       tempRect = L.rectangle(L.latLngBounds(dragStart, dragStart), {
-        color: '#1d4ed8',
+        color: mode === 'select-parcels' ? '#0f766e' : '#1d4ed8',
         weight: 2,
         dashArray: '6 4',
-        fillColor: '#2563eb',
-        fillOpacity: 0.14,
+        fillColor: mode === 'select-parcels' ? '#14b8a6' : '#2563eb',
+        fillOpacity: 0.16,
       }).addTo(map);
     });
 
@@ -450,10 +479,12 @@ export function MapViewport({
       tempRect.setBounds(L.latLngBounds(dragStart, e.latlng));
     });
 
-    const finishAoiDrag = (endLatLng: L.LatLng) => {
-      if (!dragStart) return;
+    const finishBoxDrag = (endLatLng: L.LatLng) => {
+      if (!dragStart || !dragMode) return;
       const b = L.latLngBounds(dragStart, endLatLng);
+      const finishedMode = dragMode;
       dragStart = null;
+      dragMode = null;
       if (tempRect) {
         tempRect.remove();
         tempRect = null;
@@ -461,19 +492,25 @@ export function MapViewport({
       map.dragging.enable();
       const latSpan = Math.abs(b.getNorth() - b.getSouth());
       const lngSpan = Math.abs(b.getEast() - b.getWest());
-      if (latSpan > 0.0002 && lngSpan > 0.0002) {
-        onUpdateAoiRef.current({
+      if (latSpan > 0.00005 && lngSpan > 0.00005) {
+        const box: BoundingBox = {
           north: b.getNorth(),
           south: b.getSouth(),
           east: b.getEast(),
           west: b.getWest(),
-        });
-        onChangeToolRef.current('pan');
+        };
+        if (finishedMode === 'select-parcels') {
+          onBoxSelectParcelsRef.current(box);
+          onChangeToolRef.current('pan');
+        } else if (latSpan > 0.0002 && lngSpan > 0.0002) {
+          onUpdateAoiRef.current(box);
+          onChangeToolRef.current('pan');
+        }
       }
     };
 
     map.on('mouseup', (e: L.LeafletMouseEvent) => {
-      if (dragStart) finishAoiDrag(e.latlng);
+      if (dragStart) finishBoxDrag(e.latlng);
     });
 
     // Click handler for vector drawing modes
@@ -553,7 +590,7 @@ export function MapViewport({
     }
     const map = mapRef.current;
     if (!map) return;
-    if (toolMode === 'select-aoi') {
+    if (toolMode === 'select-aoi' || toolMode === 'select-parcels') {
       map.dragging.disable();
     } else {
       map.dragging.enable();
@@ -874,6 +911,137 @@ export function MapViewport({
       rebuildContourLabels(mapRef.current, contourLabelGroupRef.current, vectorLayers);
     }
   }, [vectorLayers, printConfig.unitSystem]);
+
+  // Sync Land Parcels Layer (Off by default; clickable to inspect or multi-select)
+  useEffect(() => {
+    const group = parcelGroupRef.current;
+    const labelGroup = parcelLabelGroupRef.current;
+    const map = mapRef.current;
+    if (!group || !labelGroup || !map) return;
+
+    group.clearLayers();
+    labelGroup.clearLayers();
+
+    if (!parcelConfig.enabled || parcels.length === 0) return;
+
+    const placedLabels: Array<{ x: number; y: number }> = [];
+    const showCentroidLabels = parcelConfig.showLabels && mapZoom >= 16;
+
+    for (const parcel of parcels) {
+      const uid = parcel.properties.parcelUid;
+      const isSelected = selectedParcelIds.has(uid);
+      const isActive = activeParcelId === uid;
+
+      const geoLayer = L.geoJSON(parcel as unknown as GeoJSON.GeoJsonObject, {
+        style: () => ({
+          color: isSelected ? '#d97706' : isActive ? '#0f172a' : parcelConfig.color,
+          weight: isSelected ? 2.8 : isActive ? 2.3 : 1.35,
+          opacity: isSelected || isActive ? 1 : parcelConfig.opacity,
+          fillColor: isSelected ? '#f59e0b' : isActive ? '#0f172a' : parcelConfig.color,
+          fillOpacity: isSelected
+            ? 0.28
+            : isActive
+            ? 0.14
+            : Math.min(0.12, parcelConfig.opacity * 0.08),
+        }),
+        onEachFeature: (_feat, leafletLayer) => {
+          const props = parcel.properties;
+          const tip = document.createElement('div');
+          tip.className = 'space-y-0.5 max-w-[240px]';
+
+          const ownerLine = document.createElement('div');
+          ownerLine.className = 'font-semibold text-white truncate';
+          ownerLine.textContent = props.owner || 'Owner Not Listed';
+          tip.appendChild(ownerLine);
+
+          const metaLine = document.createElement('div');
+          metaLine.className = 'font-mono text-[10px] text-slate-300';
+          const parts = [`ID: ${props.parcelId}`];
+          if (typeof props.acreage === 'number') {
+            parts.push(`${props.acreage.toFixed(2)} ac`);
+          }
+          metaLine.textContent = parts.join(' · ');
+          tip.appendChild(metaLine);
+
+          if (props.siteAddress) {
+            const addrLine = document.createElement('div');
+            addrLine.className = 'text-[10px] text-slate-300 truncate';
+            addrLine.textContent = props.siteAddress;
+            tip.appendChild(addrLine);
+          }
+
+          leafletLayer.bindTooltip(tip, {
+            sticky: true,
+            direction: 'top',
+            offset: [0, -8],
+            className: 'parcel-hover-tooltip',
+          });
+
+          leafletLayer.on('click', (e: L.LeafletMouseEvent) => {
+            if (toolModeRef.current !== 'pan') return;
+            L.DomEvent.stopPropagation(e);
+            const ev = e.originalEvent;
+            const toggleSel =
+              parcelMultiSelectRef.current || Boolean(ev.shiftKey || ev.ctrlKey || ev.metaKey);
+            onClickParcelRef.current(parcel, toggleSel);
+          });
+        },
+      });
+
+      geoLayer.addTo(group);
+      if (isSelected || isActive) {
+        geoLayer.bringToFront();
+      }
+
+      if (showCentroidLabels && placedLabels.length < 90) {
+        const bounds = geoLayer.getBounds();
+        if (bounds.isValid()) {
+          const center = bounds.getCenter();
+          const pt = map.latLngToContainerPoint(center);
+          if (!placedLabels.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 76)) {
+            placedLabels.push({ x: pt.x, y: pt.y });
+            const el = document.createElement('div');
+            el.className = 'parcel-centroid-label';
+            el.style.position = 'absolute';
+            el.style.left = '0';
+            el.style.top = '0';
+            el.style.transform = 'translate(-50%, -50%)';
+            const ownerShort =
+              parcel.properties.owner &&
+              parcel.properties.owner !== 'Not Listed in Public GIS'
+                ? parcel.properties.owner.slice(0, 22)
+                : parcel.properties.parcelId.slice(0, 18);
+            const acresStr =
+              typeof parcel.properties.acreage === 'number'
+                ? `${parcel.properties.acreage.toFixed(2)} ac`
+                : '';
+            const line1 = document.createElement('div');
+            line1.textContent = ownerShort;
+            el.appendChild(line1);
+            if (acresStr) {
+              const line2 = document.createElement('div');
+              line2.style.fontFamily = 'var(--font-mono)';
+              line2.style.fontSize = '9px';
+              line2.textContent = acresStr;
+              el.appendChild(line2);
+            }
+            const icon = L.divIcon({
+              className: 'contour-index-label-icon',
+              html: el,
+              iconSize: [0, 0],
+              iconAnchor: [0, 0],
+            });
+            L.marker(center, {
+              icon,
+              interactive: false,
+              keyboard: false,
+              zIndexOffset: 240,
+            }).addTo(labelGroup);
+          }
+        }
+      }
+    }
+  }, [parcelConfig, parcels, selectedParcelIds, activeParcelId, mapZoom]);
 
   // Sync AOI Selection Overlay
   useEffect(() => {
@@ -1196,6 +1364,19 @@ export function MapViewport({
               type="button"
               onClick={() => onChangeToolMode('pan')}
               className="text-slate-300 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {toolMode === 'select-parcels' && (
+          <div className="inline-flex items-center gap-3 self-start bg-teal-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>Click and drag a box on the map to select multiple parcels</span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="text-teal-200 hover:text-white underline cursor-pointer"
             >
               Cancel
             </button>

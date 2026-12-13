@@ -6,6 +6,7 @@ import { MapViewport } from './components/MapViewport';
 import { PrintPreviewModal } from './components/PrintPreviewModal';
 import { ContoursPanel } from './components/sidebar/ContoursPanel';
 import { LayersPanel } from './components/sidebar/LayersPanel';
+import { ParcelsPanel } from './components/sidebar/ParcelsPanel';
 import { PrintPanel } from './components/sidebar/PrintPanel';
 import { TileExportPanel } from './components/sidebar/TileExportPanel';
 import { TopBar } from './components/TopBar';
@@ -16,6 +17,9 @@ import type {
   DownloadedTileSet,
   GeoJsonFeature,
   MapToolMode,
+  ParcelFeature,
+  ParcelLayerConfig,
+  ParcelQueryMeta,
   PrintLayoutConfig,
   RasterOverlay,
   TileExportConfig,
@@ -32,6 +36,7 @@ import {
   exportPrintPng,
   exportTileSetAsMbtiles,
   renderPrintSheetCanvas,
+  triggerFileDownload,
 } from './utils/exporters';
 import { computeGeoJsonBounds, computePrintFrameBounds, formatBytes } from './utils/geo';
 import {
@@ -45,7 +50,7 @@ import {
   saveVectorLayer,
   updateTileSetMeta,
 } from './utils/tileDb';
-import { parseVectorFile } from './utils/vectorParsers';
+import { buildParcelExportGeoJson, geoJsonToKml, parseVectorFile } from './utils/vectorParsers';
 
 interface ToastNotice {
   id: number;
@@ -221,6 +226,36 @@ export default function App() {
     groundResolutionMeters?: number;
     fallbackUsed: boolean;
   } | null>(null);
+
+  // Land Parcels (Tax/GIS) Config & Live State — OFF by default
+  const [parcelConfig, setParcelConfig] = useState<ParcelLayerConfig>({
+    enabled: false,
+    color: '#0000ff',
+    opacity: 0.9,
+    showLabels: true,
+    sourcePreference: 'auto',
+    customServiceUrl: '',
+  });
+  const [parcels, setParcels] = useState<ParcelFeature[]>([]);
+  const [parcelMeta, setParcelMeta] = useState<ParcelQueryMeta | null>(null);
+  const [isLoadingParcels, setIsLoadingParcels] = useState(false);
+  const [parcelError, setParcelError] = useState<string | null>(null);
+  const [selectedParcelMap, setSelectedParcelMap] = useState<Map<string, ParcelFeature>>(
+    () => new Map()
+  );
+  const [activeParcel, setActiveParcel] = useState<ParcelFeature | null>(null);
+  const [parcelMultiSelectMode, setParcelMultiSelectMode] = useState(false);
+  const [parcelRefreshNonce, setParcelRefreshNonce] = useState(0);
+  const parcelAbortRef = useRef<AbortController | null>(null);
+
+  const selectedParcelIds = useMemo(
+    () => new Set(selectedParcelMap.keys()),
+    [selectedParcelMap]
+  );
+  const selectedParcelsList = useMemo(
+    () => Array.from(selectedParcelMap.values()),
+    [selectedParcelMap]
+  );
 
   // Toast notifications
   const [toast, setToast] = useState<ToastNotice | null>(null);
@@ -985,11 +1020,254 @@ export default function App() {
     }
   };
 
+  // --- Land Parcels (County / State Tax GIS) Fetching, Selection & Exports ---
+
+  useEffect(() => {
+    if (!parcelConfig.enabled) {
+      parcelAbortRef.current?.abort();
+      setIsLoadingParcels(false);
+      setParcelError(null);
+      return;
+    }
+
+    if (viewportInfo.zoom < 14) {
+      parcelAbortRef.current?.abort();
+      setIsLoadingParcels(false);
+      setParcelError(null);
+      return;
+    }
+
+    if (parcelConfig.sourcePreference === 'custom' && !parcelConfig.customServiceUrl.trim()) {
+      setParcelError('Enter a valid HTTPS ArcGIS REST FeatureServer or MapServer layer URL.');
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      parcelAbortRef.current?.abort();
+      const controller = new AbortController();
+      parcelAbortRef.current = controller;
+
+      setIsLoadingParcels(true);
+      setParcelError(null);
+
+      try {
+        const res = await fetch('/api/parcels/query', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            north: viewportInfo.bounds.north,
+            south: viewportInfo.bounds.south,
+            east: viewportInfo.bounds.east,
+            west: viewportInfo.bounds.west,
+            sourcePreference: parcelConfig.sourcePreference,
+            customServiceUrl: parcelConfig.customServiceUrl.trim() || undefined,
+          }),
+        });
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          geojson?: { type?: string; features?: ParcelFeature[] };
+          features?: ParcelFeature[];
+          meta?: ParcelQueryMeta;
+        };
+
+        if (!res.ok) {
+          throw new Error(payload.error || 'Failed to load parcel data for this area.');
+        }
+
+        const loaded = Array.isArray(payload.geojson?.features)
+          ? payload.geojson.features
+          : Array.isArray(payload.features)
+          ? payload.features
+          : [];
+        setParcels(loaded);
+        setParcelMeta(payload.meta ?? null);
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+        const msg = err instanceof Error ? err.message : 'Parcel lookup failed.';
+        setParcelError(msg);
+      } finally {
+        if (parcelAbortRef.current === controller) {
+          setIsLoadingParcels(false);
+        }
+      }
+    }, 420);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    parcelConfig.enabled,
+    parcelConfig.sourcePreference,
+    parcelConfig.customServiceUrl,
+    viewportInfo.bounds.north,
+    viewportInfo.bounds.south,
+    viewportInfo.bounds.east,
+    viewportInfo.bounds.west,
+    viewportInfo.zoom,
+    parcelRefreshNonce,
+  ]);
+
+  const handleToggleParcelSelection = useCallback((parcel: ParcelFeature) => {
+    const uid = parcel.properties.parcelUid;
+    setSelectedParcelMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(uid)) {
+        next.delete(uid);
+      } else {
+        next.set(uid, parcel);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClickParcel = useCallback(
+    (parcel: ParcelFeature, toggleSelection: boolean) => {
+      setActiveParcel(parcel);
+      if (toggleSelection) {
+        handleToggleParcelSelection(parcel);
+      }
+      if (activeTab !== 'parcels') {
+        setActiveTab('parcels');
+        setSidebarOpen(true);
+      }
+    },
+    [activeTab, handleToggleParcelSelection]
+  );
+
+  const handleBoxSelectParcels = useCallback(
+    (box: BoundingBox) => {
+      let added = 0;
+      setSelectedParcelMap((prev) => {
+        const next = new Map(prev);
+        for (const parcel of parcels) {
+          const b = computeGeoJsonBounds({ type: 'FeatureCollection', features: [parcel] });
+          if (!b) continue;
+          const intersects =
+            b.west <= box.east &&
+            b.east >= box.west &&
+            b.south <= box.north &&
+            b.north >= box.south;
+          if (intersects) {
+            if (!next.has(parcel.properties.parcelUid)) added += 1;
+            next.set(parcel.properties.parcelUid, parcel);
+          }
+        }
+        return next;
+      });
+      if (added > 0) {
+        notify(`Selected ${added} parcel${added === 1 ? '' : 's'} in box.`, 'success');
+      } else {
+        notify('No loaded parcels intersected the selection box.', 'info');
+      }
+    },
+    [parcels, notify]
+  );
+
+  const handleSelectAllLoadedParcels = useCallback(() => {
+    setSelectedParcelMap((prev) => {
+      const next = new Map(prev);
+      for (const p of parcels) {
+        next.set(p.properties.parcelUid, p);
+      }
+      return next;
+    });
+  }, [parcels]);
+
+  const handleDownloadParcelsGeoJson = useCallback(
+    (features: ParcelFeature[], baseName: string) => {
+      if (features.length === 0) return;
+      const fc = buildParcelExportGeoJson(features);
+      const blob = new Blob([JSON.stringify(fc, null, 2)], {
+        type: 'application/geo+json',
+      });
+      const slug = baseName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'parcels';
+      triggerFileDownload(blob, `${slug}.geojson`);
+      notify(
+        `Downloaded ${features.length} parcel${features.length === 1 ? '' : 's'} as GeoJSON with all attributes.`,
+        'success'
+      );
+    },
+    [notify]
+  );
+
+  const handleDownloadParcelsKml = useCallback(
+    (features: ParcelFeature[], baseName: string) => {
+      if (features.length === 0) return;
+      const fc = { type: 'FeatureCollection' as const, features };
+      const kml = geoJsonToKml(baseName, fc, parcelConfig.color, 2);
+      const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
+      const slug = baseName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'parcels';
+      triggerFileDownload(blob, `${slug}.kml`);
+      notify(
+        `Downloaded ${features.length} parcel${features.length === 1 ? '' : 's'} as KML with ExtendedData attributes.`,
+        'success'
+      );
+    },
+    [parcelConfig.color, notify]
+  );
+
+  const handleOpenParcelsDxf = useCallback(
+    (features: ParcelFeature[], baseName: string) => {
+      if (features.length === 0) return;
+      const tempLayer: VectorLayer = {
+        id: `parcel_export_${Date.now()}`,
+        name: baseName,
+        kind: 'parcels',
+        geojson: { type: 'FeatureCollection', features },
+        visible: true,
+        color: parcelConfig.color,
+        weight: 2,
+        opacity: 0.9,
+        showLabels: true,
+        createdAt: Date.now(),
+        meta: {
+          source: parcelMeta?.sourceName || 'Tax GIS',
+          featureCount: features.length,
+        },
+      };
+      setDxfExportLayer(tempLayer);
+    },
+    [parcelConfig.color, parcelMeta]
+  );
+
+  const handleSaveParcelsAsVectorLayer = useCallback(
+    async (features: ParcelFeature[], baseName: string) => {
+      if (features.length === 0) return;
+      const newLayer: VectorLayer = {
+        id: `parcels_${Date.now()}`,
+        name: parcelMeta?.jurisdiction
+          ? `${parcelMeta.jurisdiction} Parcels (${features.length})`
+          : `${baseName} (${features.length})`,
+        kind: 'parcels',
+        geojson: { type: 'FeatureCollection', features },
+        visible: true,
+        color: parcelConfig.color,
+        weight: 2,
+        opacity: 0.9,
+        createdAt: Date.now(),
+        meta: {
+          source: parcelMeta?.sourceName || 'Tax GIS',
+          featureCount: features.length,
+        },
+      };
+      setVectorLayers((prev) => [newLayer, ...prev]);
+      await saveVectorLayer(newLayer).catch(() => {});
+      notify(
+        `Saved ${features.length} parcel${features.length === 1 ? '' : 's'} to Custom Vector Layers.`,
+        'success'
+      );
+    },
+    [parcelConfig.color, parcelMeta, notify]
+  );
+
   const sidebarTitle: Record<WorkspaceTab, string> = {
     layers: 'Layers & Offline Data',
     print: 'Print Layout & Scaling',
     export: 'Tile & Imagery Export',
     contours: 'USGS 3DEP 1m Contours',
+    parcels: 'Land Parcels & Tax GIS',
   };
 
   return (
@@ -1051,6 +1329,15 @@ export default function App() {
                   onUpdateVectorStyle={handleUpdateVectorStyle}
                   onDeleteVectorLayer={handleDeleteVectorLayer}
                   onExportVectorDxf={(layer) => setDxfExportLayer(layer)}
+                  parcelConfig={parcelConfig}
+                  parcelCount={parcels.length}
+                  parcelSourceName={parcelMeta?.sourceName}
+                  onToggleParcelsEnabled={() =>
+                    setParcelConfig((prev) => ({ ...prev, enabled: !prev.enabled }))
+                  }
+                  onChangeParcelsOpacity={(opacity) =>
+                    setParcelConfig((prev) => ({ ...prev, opacity }))
+                  }
                   onZoomToBounds={handleZoomToBounds}
                   onNavigateTab={(tab) => setActiveTab(tab)}
                   onStartDrawMode={(mode) => setToolMode(mode)}
@@ -1117,6 +1404,43 @@ export default function App() {
                   }}
                 />
               )}
+
+              {activeTab === 'parcels' && (
+                <ParcelsPanel
+                  config={parcelConfig}
+                  onChangeConfig={(patch) => setParcelConfig((prev) => ({ ...prev, ...patch }))}
+                  parcels={parcels}
+                  meta={parcelMeta}
+                  isLoading={isLoadingParcels}
+                  errorMsg={parcelError}
+                  mapZoom={viewportInfo.zoom}
+                  toolMode={toolMode}
+                  multiSelectMode={parcelMultiSelectMode}
+                  onToggleMultiSelectMode={() => setParcelMultiSelectMode((v) => !v)}
+                  onStartBoxSelect={() => setToolMode('select-parcels')}
+                  onCancelBoxSelect={() => setToolMode('pan')}
+                  selectedParcelIds={selectedParcelIds}
+                  selectedParcels={selectedParcelsList}
+                  activeParcel={activeParcel}
+                  onSelectActiveParcel={(parcel) => setActiveParcel(parcel)}
+                  onToggleParcelSelection={handleToggleParcelSelection}
+                  onSelectAllLoaded={handleSelectAllLoadedParcels}
+                  onClearSelection={() => setSelectedParcelMap(new Map())}
+                  onRefresh={() => setParcelRefreshNonce((n) => n + 1)}
+                  onZoomInForParcels={() =>
+                    setFlyToRequest({
+                      center: viewportInfo.center,
+                      zoom: 15,
+                      id: Date.now(),
+                    })
+                  }
+                  onZoomToBounds={handleZoomToBounds}
+                  onDownloadGeoJson={handleDownloadParcelsGeoJson}
+                  onDownloadKml={handleDownloadParcelsKml}
+                  onDownloadDxf={handleOpenParcelsDxf}
+                  onSaveAsVectorLayer={handleSaveParcelsAsVectorLayer}
+                />
+              )}
             </div>
           </aside>
         ) : (
@@ -1138,6 +1462,13 @@ export default function App() {
           rasterOverlays={rasterOverlays}
           downloadedTileSets={downloadedTileSets}
           vectorLayers={vectorLayers}
+          parcelConfig={parcelConfig}
+          parcels={parcels}
+          selectedParcelIds={selectedParcelIds}
+          activeParcelId={activeParcel?.properties.parcelUid ?? null}
+          parcelMultiSelectMode={parcelMultiSelectMode}
+          onClickParcel={handleClickParcel}
+          onBoxSelectParcels={handleBoxSelectParcels}
           printConfig={printConfig}
           onUpdatePrintCenter={(center) => setPrintConfig((prev) => ({ ...prev, center }))}
           aoiBounds={aoiBounds}

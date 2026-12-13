@@ -28,6 +28,7 @@ import {
   startMbtilesJob,
 } from './server/mbtilesJobs.ts';
 import { getAllNadCoordinateSystems } from './server/nadCrs.ts';
+import { queryParcelsForBounds, type ParcelSourcePreference } from './server/parcels.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -457,6 +458,70 @@ app.post('/api/elevation/contours', async (req, res) => {
     res.status(502).json({
       error: err instanceof Error ? err.message : 'Failed to generate contours from DEM.',
     });
+  }
+});
+
+// Land Parcel Tax/GIS query endpoint (Locality/County GIS first -> State GIS fallback)
+app.post('/api/parcels/query', async (req, res) => {
+  const body = req.body ?? {};
+  const north = Number(body.north);
+  const south = Number(body.south);
+  const east = Number(body.east);
+  const west = Number(body.west);
+  const allowedPrefs: ParcelSourcePreference[] = ['auto', 'state', 'custom'];
+  const sourcePreference: ParcelSourcePreference = allowedPrefs.includes(body.sourcePreference)
+    ? body.sourcePreference
+    : 'auto';
+  const customServiceUrl =
+    typeof body.customServiceUrl === 'string' ? body.customServiceUrl.trim().slice(0, 600) : '';
+
+  if (
+    !Number.isFinite(north) ||
+    !Number.isFinite(south) ||
+    !Number.isFinite(east) ||
+    !Number.isFinite(west) ||
+    south >= north ||
+    west >= east ||
+    south < -85 ||
+    north > 85 ||
+    west < -180 ||
+    east > 180
+  ) {
+    res.status(400).json({ error: 'Invalid geographic bounding box.' });
+    return;
+  }
+
+  if (north - south > 0.18 || east - west > 0.25) {
+    res.status(400).json({
+      error: 'Zoom in closer (Zoom 14+) to query land parcels for this area.',
+    });
+    return;
+  }
+
+  if (sourcePreference === 'custom' && !customServiceUrl) {
+    res.status(400).json({ error: 'Enter a valid HTTPS ArcGIS REST FeatureServer or MapServer URL.' });
+    return;
+  }
+
+  try {
+    const result = await queryParcelsForBounds({
+      north,
+      south,
+      east,
+      west,
+      sourcePreference,
+      customServiceUrl: sourcePreference === 'custom' ? customServiceUrl : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to load parcel records from GIS.';
+    const isClientError =
+      msg.includes('Invalid GIS') ||
+      msg.includes('must use HTTPS') ||
+      msg.includes('public domain') ||
+      msg.includes('Blocked request') ||
+      msg.includes('must be a public ArcGIS');
+    res.status(isClientError ? 400 : 502).json({ error: msg });
   }
 });
 

@@ -5,6 +5,7 @@ import {
   EyeOff,
   FileUp,
   Image as ImageIcon,
+  Landmark,
   Layers,
   MapPin,
   Mountain,
@@ -20,6 +21,7 @@ import type {
   BoundingBox,
   DownloadedTileSet,
   MapToolMode,
+  ParcelLayerConfig,
   RasterOverlay,
   VectorLayer,
   WorkspaceTab,
@@ -57,6 +59,11 @@ interface LayersPanelProps {
   ) => void;
   onDeleteVectorLayer: (id: string) => void;
   onExportVectorDxf: (layer: VectorLayer) => void;
+  parcelConfig: ParcelLayerConfig;
+  parcelCount: number;
+  parcelSourceName?: string;
+  onToggleParcelsEnabled: () => void;
+  onChangeParcelsOpacity: (opacity: number) => void;
   onZoomToBounds: (bounds: BoundingBox) => void;
   onNavigateTab: (tab: WorkspaceTab) => void;
   onStartDrawMode: (mode: MapToolMode) => void;
@@ -89,6 +96,11 @@ export function LayersPanel({
   onUpdateVectorStyle,
   onDeleteVectorLayer,
   onExportVectorDxf,
+  parcelConfig,
+  parcelCount,
+  parcelSourceName,
+  onToggleParcelsEnabled,
+  onChangeParcelsOpacity,
   onZoomToBounds,
   onNavigateTab,
   onStartDrawMode,
@@ -461,7 +473,78 @@ export function LayersPanel({
         )}
       </section>
 
-      {/* Section 3: Custom Vector & Contour Layers */}
+      {/* Section 4: Live Land Parcels Layer (Off by Default) */}
+      <section className="p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Landmark className="w-4 h-4 text-slate-500" />
+            <h2 className="text-xs font-semibold text-slate-900">Land Parcels (Tax GIS)</h2>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('parcels')}
+            className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+          >
+            Inspect &amp; Export
+          </button>
+        </div>
+
+        <div className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={onToggleParcelsEnabled}
+                aria-label={parcelConfig.enabled ? 'Hide land parcels layer' : 'Show land parcels layer'}
+                title={parcelConfig.enabled ? 'Turn off Land Parcels' : 'Turn on Land Parcels'}
+                className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
+                  parcelConfig.enabled
+                    ? 'text-blue-700 bg-blue-50'
+                    : 'text-slate-400 hover:text-slate-700'
+                }`}
+              >
+                {parcelConfig.enabled ? (
+                  <Eye className="w-3.5 h-3.5" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-900">
+                  County / State Parcel Boundaries
+                </div>
+                <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                  {parcelConfig.enabled
+                    ? parcelSourceName
+                      ? `${parcelSourceName} · ${parcelCount} in view`
+                      : 'Active (zoom to z14+ to load parcels)'
+                    : 'Off by default · Click eye to enable'}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {parcelConfig.enabled && (
+            <div className="flex items-center gap-2 pl-7">
+              <span className="text-[11px] text-slate-500">Opacity</span>
+              <input
+                type="range"
+                min={0.2}
+                max={1}
+                step={0.05}
+                value={parcelConfig.opacity}
+                onChange={(e) => onChangeParcelsOpacity(Number(e.target.value))}
+                className="flex-1 accent-blue-700"
+              />
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
+                {Math.round(parcelConfig.opacity * 100)}%
+              </span>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Section 5: Custom Vector & Contour Layers */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -535,6 +618,8 @@ export function LayersPanel({
               const metaSummary =
                 layer.kind === 'contours' && layer.meta
                   ? `Contours · ${layer.geojson.features.length} lines · ${layer.meta.interval ?? ''} ${layer.meta.units ?? 'ft'}`
+                  : layer.kind === 'parcels'
+                  ? `Parcels · ${layer.geojson.features.length} tracts${layer.meta?.source ? ` · ${layer.meta.source}` : ''}`
                   : layer.kind === 'drawn'
                   ? `Drawn · ${layer.geojson.features.length} features${layer.meta?.source ? ` · ${layer.meta.source}` : ''}`
                   : `Vector · ${layer.geojson.features.length} features`;
