@@ -27,6 +27,7 @@ import type {
   RasterOverlay,
   VectorLayer,
 } from '../types/map';
+import { computeDeedTract } from '../utils/deedPlotter';
 import { US_SURVEY_FEET_PER_METER } from '../utils/dxfExporter';
 import {
   buildLeafletTileTemplate,
@@ -50,6 +51,17 @@ interface MapViewportProps {
   parcelMultiSelectMode: boolean;
   onClickParcel: (parcel: ParcelFeature, toggleSelection: boolean) => void;
   onBoxSelectParcels: (bounds: BoundingBox) => void;
+  activeDeedTractId: string | null;
+  deedSnapVertexIndex: number;
+  onSelectDeedTract: (id: string) => void;
+  onMoveDeedTract: (id: string, dLat: number, dLng: number) => void;
+  onSetDeedPob: (id: string, pob: { lat: number; lng: number }, snappedLabel?: string) => void;
+  onSnapDeedCorner: (
+    id: string,
+    vertexIndex: number,
+    target: { lat: number; lng: number },
+    snappedLabel?: string
+  ) => void;
   printConfig: PrintLayoutConfig;
   onUpdatePrintCenter: (center: { lat: number; lng: number }) => void;
   aoiBounds: BoundingBox | null;
@@ -328,6 +340,259 @@ function rebuildContourLabels(map: L.Map, group: L.LayerGroup, layers: VectorLay
   }
 }
 
+interface SnapCandidate {
+  lat: number;
+  lng: number;
+  label: string;
+}
+
+function collectSnapCandidates(
+  parcels: ParcelFeature[],
+  parcelsEnabled: boolean,
+  vectorLayers: VectorLayer[],
+  excludeDeedId: string | null,
+  mapBounds: L.LatLngBounds
+): SnapCandidate[] {
+  const padded = mapBounds.pad(0.08);
+  const out: SnapCandidate[] = [];
+  const pushPt = (lng: number, lat: number, label: string) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    if (!padded.contains([lat, lng])) return;
+    out.push({ lat, lng, label });
+  };
+
+  if (parcelsEnabled) {
+    for (const p of parcels) {
+      const geom = p.geometry;
+      const rings =
+        geom.type === 'Polygon'
+          ? (geom.coordinates as number[][][])
+          : (geom.coordinates as number[][][][]).flat();
+      for (const ring of rings) {
+        for (const pt of ring) {
+          pushPt(pt[0], pt[1], `Parcel corner (${p.properties.parcelId})`);
+        }
+      }
+    }
+  }
+
+  for (const layer of vectorLayers) {
+    if (!layer.visible) continue;
+    if (layer.kind === 'contours') continue;
+    if (layer.kind === 'deed' && layer.id === excludeDeedId) continue;
+
+    for (const f of layer.geojson.features) {
+      const g = f.geometry;
+      if (!g) continue;
+      const tag = layer.kind === 'deed' ? `${layer.name} corner` : `${layer.name} vertex`;
+      if (g.type === 'Point') {
+        const c = g.coordinates as number[];
+        pushPt(c[0], c[1], String((f.properties as Record<string, unknown> | null)?.name || tag));
+      } else if (g.type === 'LineString') {
+        for (const c of g.coordinates as number[][]) pushPt(c[0], c[1], tag);
+      } else if (g.type === 'MultiLineString' || g.type === 'Polygon') {
+        for (const ring of g.coordinates as number[][][]) {
+          for (const c of ring) pushPt(c[0], c[1], tag);
+        }
+      } else if (g.type === 'MultiPolygon') {
+        for (const poly of g.coordinates as number[][][][]) {
+          for (const ring of poly) {
+            for (const c of ring) pushPt(c[0], c[1], tag);
+          }
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+function findNearestSnapCandidate(
+  map: L.Map,
+  cursorLatLng: L.LatLng,
+  candidates: SnapCandidate[],
+  thresholdPx = 18
+): SnapCandidate | null {
+  if (candidates.length === 0) return null;
+  const cursorPt = map.latLngToContainerPoint(cursorLatLng);
+  let best: SnapCandidate | null = null;
+  let bestDist = thresholdPx;
+
+  for (const cand of candidates) {
+    const pt = map.latLngToContainerPoint([cand.lat, cand.lng]);
+    const dist = Math.hypot(pt.x - cursorPt.x, pt.y - cursorPt.y);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+  return best;
+}
+
+function rebuildDeedPlatLabels(
+  map: L.Map,
+  group: L.LayerGroup,
+  layers: VectorLayer[],
+  activeDeedTractId: string | null,
+  toolMode: MapToolMode,
+  snapVertexIndex: number,
+  onSelectTract: (id: string) => void,
+  onSetPob: (id: string, pob: { lat: number; lng: number }) => void
+): void {
+  group.clearLayers();
+  const deedLayers = layers.filter((l) => l.visible && l.kind === 'deed' && l.meta?.deedTract);
+  if (deedLayers.length === 0) return;
+
+  const zoom = map.getZoom();
+  const fontSize = Math.round(Math.max(9, Math.min(12.5, 8.5 + (zoom - 13) * 0.65)) * 10) / 10;
+
+  for (const layer of deedLayers) {
+    const tract = layer.meta?.deedTract;
+    if (!tract) continue;
+    const computed = computeDeedTract(tract);
+    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(layer.color) ? layer.color : '#dc2626';
+    const isActive = layer.id === activeDeedTractId;
+    const centroidPt = map.latLngToLayerPoint([
+      computed.centroidLatLng.lat,
+      computed.centroidLatLng.lng,
+    ]);
+
+    // 1. Recorded-plat Bearing & Distance labels aligned parallel to every call line
+    if (tract.showCallLabels !== false) {
+      for (const seg of computed.segments) {
+        const p1 = map.latLngToLayerPoint([seg.startLatLng.lat, seg.startLatLng.lng]);
+        const p2 = map.latLngToLayerPoint([seg.endLatLng.lat, seg.endLatLng.lng]);
+        const dx = p2.x - p1.x;
+        const dy = p2.y - p1.y;
+        const segPx = Math.hypot(dx, dy);
+        if (segPx < 30) continue;
+
+        let angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+        if (angleDeg > 90) angleDeg -= 180;
+        if (angleDeg < -90) angleDeg += 180;
+
+        // Midpoint pushed slightly perpendicular outward from the tract centroid
+        const mx = (p1.x + p2.x) / 2;
+        const my = (p1.y + p2.y) / 2;
+        let nx = -dy / segPx;
+        let ny = dx / segPx;
+        if (computed.segments.length >= 3) {
+          const outX = mx - centroidPt.x;
+          const outY = my - centroidPt.y;
+          if (nx * outX + ny * outY < 0) {
+            nx = -nx;
+            ny = -ny;
+          }
+        }
+        const offsetPx = 10;
+        const labelLatLng = map.layerPointToLatLng(
+          L.point(mx + nx * offsetPx, my + ny * offsetPx)
+        );
+
+        const el = document.createElement('span');
+        el.className = 'deed-call-label-text';
+        el.textContent = seg.platLabel;
+        el.style.color = safeColor;
+        el.style.fontSize = `${fontSize}px`;
+        el.style.transform = `translate(-50%, -50%) rotate(${angleDeg.toFixed(1)}deg)`;
+
+        L.marker(labelLatLng, {
+          interactive: false,
+          keyboard: false,
+          zIndexOffset: 240,
+          icon: L.divIcon({
+            className: 'deed-plat-label-icon',
+            html: el,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          }),
+        }).addTo(group);
+      }
+    }
+
+    // 2. Tract Name & Acreage label at visual centroid
+    if (tract.showTractLabel !== false && computed.segments.length >= 3) {
+      const wrap = document.createElement('div');
+      wrap.className = 'deed-tract-label-text';
+      wrap.style.color = safeColor;
+      wrap.style.transform = 'translate(-50%, -50%)';
+
+      const nameEl = document.createElement('div');
+      nameEl.style.fontSize = `${Math.max(10.5, fontSize + 1)}px`;
+      nameEl.style.fontWeight = '700';
+      nameEl.textContent = tract.name;
+      wrap.appendChild(nameEl);
+
+      const acEl = document.createElement('div');
+      acEl.style.fontFamily = 'var(--font-mono)';
+      acEl.style.fontSize = `${Math.max(9.5, fontSize - 0.5)}px`;
+      acEl.style.fontWeight = '600';
+      acEl.textContent = `${computed.acres.toFixed(2)} Acres`;
+      wrap.appendChild(acEl);
+
+      L.marker([computed.centroidLatLng.lat, computed.centroidLatLng.lng], {
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 230,
+        icon: L.divIcon({
+          className: 'deed-plat-label-icon',
+          html: wrap,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
+      }).addTo(group);
+    }
+
+    // 3. Corner monuments & draggable POB handle for active tract
+    if (isActive) {
+      computed.verticesLatLng.forEach((v, vIdx) => {
+        const isSnapAnchor = toolMode === 'deed-snap' && vIdx === snapVertexIndex;
+        if (vIdx === 0) {
+          // Draggable POB monument handle (works even in normal Pan mode)
+          const pobEl = document.createElement('div');
+          pobEl.style.width = isSnapAnchor ? '16px' : '13px';
+          pobEl.style.height = isSnapAnchor ? '16px' : '13px';
+          pobEl.style.background = isSnapAnchor ? '#f59e0b' : safeColor;
+          pobEl.style.border = '2px solid #ffffff';
+          pobEl.style.boxShadow = '0 1px 4px rgba(15,23,42,0.45)';
+          pobEl.style.transform = 'translate(-50%, -50%) rotate(45deg)';
+          pobEl.style.cursor = 'grab';
+
+          const pobMarker = L.marker([v.lat, v.lng], {
+            draggable: toolMode === 'pan' || toolMode === 'deed-move',
+            zIndexOffset: 300,
+            icon: L.divIcon({
+              className: 'deed-pob-handle-icon',
+              html: pobEl,
+              iconSize: [16, 16],
+              iconAnchor: [8, 8],
+            }),
+          });
+          pobMarker.bindTooltip(
+            `${tract.name} — POB (Drag to move tract)`,
+            { direction: 'top', offset: [0, -8] }
+          );
+          pobMarker.on('click', () => onSelectTract(layer.id));
+          pobMarker.on('dragend', () => {
+            const pos = pobMarker.getLatLng();
+            onSetPob(layer.id, { lat: pos.lat, lng: pos.lng });
+          });
+          pobMarker.addTo(group);
+        } else {
+          L.circleMarker([v.lat, v.lng], {
+            radius: isSnapAnchor ? 6.5 : 3.5,
+            color: '#ffffff',
+            weight: isSnapAnchor ? 2.2 : 1.5,
+            fillColor: isSnapAnchor ? '#f59e0b' : safeColor,
+            fillOpacity: 1,
+            interactive: false,
+          }).addTo(group);
+        }
+      });
+    }
+  }
+}
+
 export function MapViewport({
   baseLayer,
   baseOpacity,
@@ -341,6 +606,12 @@ export function MapViewport({
   parcelMultiSelectMode,
   onClickParcel,
   onBoxSelectParcels,
+  activeDeedTractId,
+  deedSnapVertexIndex,
+  onSelectDeedTract,
+  onMoveDeedTract,
+  onSetDeedPob,
+  onSnapDeedCorner,
   printConfig,
   onUpdatePrintCenter,
   aoiBounds,
@@ -358,6 +629,8 @@ export function MapViewport({
   const offlineLayersRef = useRef<Map<string, L.GridLayer>>(new Map());
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
   const contourLabelGroupRef = useRef<L.LayerGroup | null>(null);
+  const deedLabelGroupRef = useRef<L.LayerGroup | null>(null);
+  const snapPreviewGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const printGroupRef = useRef<L.LayerGroup | null>(null);
@@ -395,12 +668,28 @@ export function MapViewport({
   onUpdatePrintCenterRef.current = onUpdatePrintCenter;
   const vectorLayersRef = useRef(vectorLayers);
   vectorLayersRef.current = vectorLayers;
+  const parcelsRef = useRef(parcels);
+  parcelsRef.current = parcels;
+  const parcelsEnabledRef = useRef(parcelConfig.enabled);
+  parcelsEnabledRef.current = parcelConfig.enabled;
   const onClickParcelRef = useRef(onClickParcel);
   onClickParcelRef.current = onClickParcel;
   const onBoxSelectParcelsRef = useRef(onBoxSelectParcels);
   onBoxSelectParcelsRef.current = onBoxSelectParcels;
   const parcelMultiSelectRef = useRef(parcelMultiSelectMode);
   parcelMultiSelectRef.current = parcelMultiSelectMode;
+  const activeDeedTractIdRef = useRef(activeDeedTractId);
+  activeDeedTractIdRef.current = activeDeedTractId;
+  const deedSnapVertexIndexRef = useRef(deedSnapVertexIndex);
+  deedSnapVertexIndexRef.current = deedSnapVertexIndex;
+  const onSelectDeedTractRef = useRef(onSelectDeedTract);
+  onSelectDeedTractRef.current = onSelectDeedTract;
+  const onMoveDeedTractRef = useRef(onMoveDeedTract);
+  onMoveDeedTractRef.current = onMoveDeedTract;
+  const onSetDeedPobRef = useRef(onSetDeedPob);
+  onSetDeedPobRef.current = onSetDeedPob;
+  const onSnapDeedCornerRef = useRef(onSnapDeedCorner);
+  onSnapDeedCornerRef.current = onSnapDeedCorner;
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -419,6 +708,8 @@ export function MapViewport({
     map.attributionControl.setPrefix('');
     vectorGroupRef.current = L.layerGroup().addTo(map);
     contourLabelGroupRef.current = L.layerGroup().addTo(map);
+    deedLabelGroupRef.current = L.layerGroup().addTo(map);
+    snapPreviewGroupRef.current = L.layerGroup().addTo(map);
     parcelGroupRef.current = L.layerGroup().addTo(map);
     parcelLabelGroupRef.current = L.layerGroup().addTo(map);
     aoiGroupRef.current = L.layerGroup().addTo(map);
@@ -432,6 +723,18 @@ export function MapViewport({
       setMapZoom(z);
       if (contourLabelGroupRef.current) {
         rebuildContourLabels(map, contourLabelGroupRef.current, vectorLayersRef.current);
+      }
+      if (deedLabelGroupRef.current) {
+        rebuildDeedPlatLabels(
+          map,
+          deedLabelGroupRef.current,
+          vectorLayersRef.current,
+          activeDeedTractIdRef.current,
+          toolModeRef.current,
+          deedSnapVertexIndexRef.current,
+          (id) => onSelectDeedTractRef.current(id),
+          (id, pob) => onSetDeedPobRef.current(id, pob)
+        );
       }
       onViewportRef.current({
         center: { lat: c.lat, lng: c.lng },
@@ -448,15 +751,52 @@ export function MapViewport({
     map.on('moveend zoomend resize', emitViewport);
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
       setCursorCoords({ lat: e.latlng.lat, lng: e.latlng.lng });
+      const mode = toolModeRef.current;
+      if (snapPreviewGroupRef.current) {
+        snapPreviewGroupRef.current.clearLayers();
+        if (mode === 'deed-snap' || mode === 'deed-set-pob') {
+          const candidates = collectSnapCandidates(
+            parcelsRef.current,
+            parcelsEnabledRef.current,
+            vectorLayersRef.current,
+            activeDeedTractIdRef.current,
+            map.getBounds()
+          );
+          const hit = findNearestSnapCandidate(map, e.latlng, candidates, 18);
+          if (hit) {
+            const ring = L.circleMarker([hit.lat, hit.lng], {
+              radius: 9,
+              color: '#f59e0b',
+              weight: 2.5,
+              fillColor: '#fef3c7',
+              fillOpacity: 0.45,
+              interactive: false,
+            });
+            ring.bindTooltip(`Snap: ${hit.label}`, {
+              permanent: true,
+              direction: 'top',
+              offset: [0, -10],
+              className: 'print-frame-label',
+            });
+            ring.addTo(snapPreviewGroupRef.current);
+          }
+        }
+      }
     });
 
-    // AOI & Parcel Box-Select rectangle drag interaction
+    // AOI, Parcel Box-Select, and Deed Drag-to-Move interactions
     let dragStart: L.LatLng | null = null;
     let dragMode: 'select-aoi' | 'select-parcels' | null = null;
     let tempRect: L.Rectangle | null = null;
+    let deedDragLast: L.LatLng | null = null;
 
     map.on('mousedown', (e: L.LeafletMouseEvent) => {
       const mode = toolModeRef.current;
+      if (mode === 'deed-move' && activeDeedTractIdRef.current) {
+        map.dragging.disable();
+        deedDragLast = e.latlng;
+        return;
+      }
       if (mode !== 'select-aoi' && mode !== 'select-parcels') return;
       map.dragging.disable();
       dragStart = e.latlng;
@@ -475,6 +815,15 @@ export function MapViewport({
     });
 
     map.on('mousemove', (e: L.LeafletMouseEvent) => {
+      if (deedDragLast && activeDeedTractIdRef.current) {
+        const dLat = e.latlng.lat - deedDragLast.lat;
+        const dLng = e.latlng.lng - deedDragLast.lng;
+        deedDragLast = e.latlng;
+        if (Math.abs(dLat) > 1e-9 || Math.abs(dLng) > 1e-9) {
+          onMoveDeedTractRef.current(activeDeedTractIdRef.current, dLat, dLng);
+        }
+        return;
+      }
       if (!dragStart || !tempRect) return;
       tempRect.setBounds(L.latLngBounds(dragStart, e.latlng));
     });
@@ -510,12 +859,51 @@ export function MapViewport({
     };
 
     map.on('mouseup', (e: L.LeafletMouseEvent) => {
+      if (deedDragLast) {
+        deedDragLast = null;
+        return;
+      }
       if (dragStart) finishBoxDrag(e.latlng);
     });
 
-    // Click handler for vector drawing modes
+    // Click handler for vector drawing & deed POB/Snap modes
     map.on('click', (e: L.LeafletMouseEvent) => {
       const mode = toolModeRef.current;
+      if (mode === 'deed-set-pob' && activeDeedTractIdRef.current) {
+        const candidates = collectSnapCandidates(
+          parcelsRef.current,
+          parcelsEnabledRef.current,
+          vectorLayersRef.current,
+          activeDeedTractIdRef.current,
+          map.getBounds()
+        );
+        const hit = findNearestSnapCandidate(map, e.latlng, candidates, 18);
+        const target = hit ? { lat: hit.lat, lng: hit.lng } : { lat: e.latlng.lat, lng: e.latlng.lng };
+        onSetDeedPobRef.current(activeDeedTractIdRef.current, target, hit?.label);
+        snapPreviewGroupRef.current?.clearLayers();
+        onChangeToolRef.current('pan');
+        return;
+      }
+      if (mode === 'deed-snap' && activeDeedTractIdRef.current) {
+        const candidates = collectSnapCandidates(
+          parcelsRef.current,
+          parcelsEnabledRef.current,
+          vectorLayersRef.current,
+          activeDeedTractIdRef.current,
+          map.getBounds()
+        );
+        const hit = findNearestSnapCandidate(map, e.latlng, candidates, 18);
+        const target = hit ? { lat: hit.lat, lng: hit.lng } : { lat: e.latlng.lat, lng: e.latlng.lng };
+        onSnapDeedCornerRef.current(
+          activeDeedTractIdRef.current,
+          deedSnapVertexIndexRef.current,
+          target,
+          hit?.label
+        );
+        snapPreviewGroupRef.current?.clearLayers();
+        onChangeToolRef.current('pan');
+        return;
+      }
       if (mode === 'draw-marker') {
         const pt: [number, number] = [
           Math.round(e.latlng.lng * 1e6) / 1e6,
@@ -588,9 +976,12 @@ export function MapViewport({
       draftPointsRef.current = [];
       setDraftPoints([]);
     }
+    if (toolMode !== 'deed-snap' && toolMode !== 'deed-set-pob') {
+      snapPreviewGroupRef.current?.clearLayers();
+    }
     const map = mapRef.current;
     if (!map) return;
-    if (toolMode === 'select-aoi' || toolMode === 'select-parcels') {
+    if (toolMode === 'select-aoi' || toolMode === 'select-parcels' || toolMode === 'deed-move') {
       map.dragging.disable();
     } else {
       map.dragging.enable();
@@ -804,6 +1195,31 @@ export function MapViewport({
               opacity: isIndex ? Math.min(1, layer.opacity) : layer.opacity * 0.72,
             };
           }
+          if (layer.kind === 'deed') {
+            const role = String(props.deedRole || '');
+            if (role === 'closing-tie') {
+              return {
+                color: layer.color,
+                weight: Math.max(1.5, layer.weight * 0.75),
+                opacity: layer.opacity * 0.75,
+                dashArray: '6 5',
+              };
+            }
+            if (role === 'call') {
+              return {
+                color: layer.color,
+                weight: layer.id === activeDeedTractId ? Math.max(2.6, layer.weight + 0.4) : layer.weight,
+                opacity: layer.opacity,
+              };
+            }
+            return {
+              color: layer.color,
+              weight: layer.id === activeDeedTractId ? Math.max(2.4, layer.weight) : layer.weight,
+              opacity: layer.opacity,
+              fillColor: layer.color,
+              fillOpacity: layer.opacity * 0.14,
+            };
+          }
           return {
             color: layer.color,
             weight: layer.weight,
@@ -812,14 +1228,25 @@ export function MapViewport({
             fillOpacity: layer.opacity * 0.18,
           };
         },
-        pointToLayer: (_feature, latlng) =>
-          L.circleMarker(latlng, {
+        pointToLayer: (feature, latlng) => {
+          const props = (feature?.properties || {}) as Record<string, unknown>;
+          if (layer.kind === 'deed' && props.deedRole === 'pob') {
+            return L.circleMarker(latlng, {
+              radius: 4.5,
+              color: '#ffffff',
+              weight: 2,
+              fillColor: layer.color,
+              fillOpacity: layer.opacity,
+            });
+          }
+          return L.circleMarker(latlng, {
             radius: 5.5,
             color: '#ffffff',
             weight: 2,
             fillColor: layer.color,
             fillOpacity: layer.opacity,
-          }),
+          });
+        },
         onEachFeature: (feature, leafletLayer) => {
           const props = (feature.properties || {}) as Record<string, unknown>;
           const isMetric = printConfig.unitSystem === 'metric';
@@ -828,6 +1255,30 @@ export function MapViewport({
             isMetric
               ? `${m.toFixed(1)} m`
               : `${(m * METERS_TO_FT).toLocaleString(undefined, { maximumFractionDigits: 1 })} ft`;
+
+          if (layer.kind === 'deed') {
+            leafletLayer.on('click', () => {
+              if (toolModeRef.current === 'pan') {
+                onSelectDeedTractRef.current(layer.id);
+              }
+            });
+            if (props.deedRole === 'call' && props.platLabel) {
+              leafletLayer.bindTooltip(`L${props.callNumber}: ${String(props.platLabel)}`, {
+                sticky: true,
+                direction: 'top',
+                className: 'parcel-hover-tooltip',
+              });
+              return;
+            }
+            if (props.deedRole === 'closing-tie' && props.platLabel) {
+              leafletLayer.bindTooltip(String(props.platLabel), {
+                sticky: true,
+                direction: 'top',
+                className: 'parcel-hover-tooltip',
+              });
+              return;
+            }
+          }
 
           if (layer.kind === 'contours' && props.elevation !== undefined) {
             const label = `${props.elevation} ${props.units || 'ft'}${props.isIndex ? ' (Index)' : ''}`;
@@ -842,19 +1293,19 @@ export function MapViewport({
 
             if (props.name) {
               const title = document.createElement('div');
-              title.className = 'font-semibold text-slate-900';
+              title.className = 'font-semibold text-slate-900 dark:text-slate-100';
               title.textContent = String(props.name);
               container.appendChild(title);
             }
 
             if (props.elevationLoading) {
               const loadingEl = document.createElement('div');
-              loadingEl.className = 'text-[11px] font-mono text-blue-700';
+              loadingEl.className = 'text-[11px] font-mono text-blue-700 dark:text-blue-400';
               loadingEl.textContent = 'Sampling USGS 3DEP 1m DEM…';
               container.appendChild(loadingEl);
             } else if (typeof props.elevationMeters === 'number') {
               const elevRow = document.createElement('div');
-              elevRow.className = 'text-[11px] font-mono text-slate-800';
+              elevRow.className = 'text-[11px] font-mono text-slate-800 dark:text-slate-200';
               const m = props.elevationMeters;
               const ft = typeof props.elevationFeet === 'number' ? props.elevationFeet : m * METERS_TO_FT;
               elevRow.textContent = isMetric
@@ -866,7 +1317,7 @@ export function MapViewport({
               const valid = vals.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
               if (valid.length > 0) {
                 const summary = document.createElement('div');
-                summary.className = 'text-[11px] font-mono text-slate-800';
+                summary.className = 'text-[11px] font-mono text-slate-800 dark:text-slate-200';
                 const minV = Math.min(...valid);
                 const maxV = Math.max(...valid);
                 summary.textContent = `Elev: ${fmtElev(minV)} – ${fmtElev(maxV)}`;
@@ -877,7 +1328,7 @@ export function MapViewport({
 
                 const listBox = document.createElement('div');
                 listBox.className =
-                  'max-h-28 overflow-y-auto border-t border-slate-200 pt-1 mt-1 space-y-0.5 font-mono text-[10px] text-slate-600';
+                  'max-h-28 overflow-y-auto border-t border-slate-200 dark:border-slate-700 pt-1 mt-1 space-y-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300';
                 vals.forEach((v, idx) => {
                   const row = document.createElement('div');
                   row.textContent = `V${idx + 1}: ${typeof v === 'number' ? fmtElev(v) : 'No DEM data'}`;
@@ -889,14 +1340,14 @@ export function MapViewport({
 
             if (props.elevationSource && !props.elevationLoading) {
               const src = document.createElement('div');
-              src.className = 'text-[10px] text-slate-500';
+              src.className = 'text-[10px] text-slate-500 dark:text-slate-400';
               src.textContent = `Source: ${String(props.elevationSource)}`;
               container.appendChild(src);
             }
 
             if (props.description) {
               const desc = document.createElement('div');
-              desc.className = 'text-slate-600 mt-0.5';
+              desc.className = 'text-slate-600 dark:text-slate-300 mt-0.5';
               desc.textContent = String(props.description);
               container.appendChild(desc);
             }
@@ -910,7 +1361,19 @@ export function MapViewport({
     if (mapRef.current && contourLabelGroupRef.current) {
       rebuildContourLabels(mapRef.current, contourLabelGroupRef.current, vectorLayers);
     }
-  }, [vectorLayers, printConfig.unitSystem]);
+    if (mapRef.current && deedLabelGroupRef.current) {
+      rebuildDeedPlatLabels(
+        mapRef.current,
+        deedLabelGroupRef.current,
+        vectorLayers,
+        activeDeedTractId,
+        toolMode,
+        deedSnapVertexIndex,
+        (id) => onSelectDeedTractRef.current(id),
+        (id, pob) => onSetDeedPobRef.current(id, pob)
+      );
+    }
+  }, [vectorLayers, printConfig.unitSystem, activeDeedTractId, toolMode, deedSnapVertexIndex]);
 
   // Sync Land Parcels Layer (Off by default; clickable to inspect or multi-select)
   useEffect(() => {
@@ -1202,7 +1665,8 @@ export function MapViewport({
   };
 
   const approxScale = zoomToApproxScale(mapZoom, cursorCoords.lat);
-  const isCrosshair = toolMode !== 'pan';
+  const isMoveMode = toolMode === 'deed-move';
+  const isCrosshair = toolMode !== 'pan' && !isMoveMode;
 
   const cursorProjectedLabel = useMemo(() => {
     if (printConfig.crs.isGeographic) return null;
@@ -1236,8 +1700,8 @@ export function MapViewport({
 
   return (
     <div
-      className={`relative flex-1 h-full min-w-0 bg-slate-200 overflow-hidden ${
-        isCrosshair ? 'mode-crosshair' : ''
+      className={`relative flex-1 h-full min-w-0 bg-slate-200 dark:bg-slate-950 overflow-hidden ${
+        isMoveMode ? 'mode-move' : isCrosshair ? 'mode-crosshair' : ''
       }`}
     >
       <div ref={containerRef} className="w-full h-full z-0" />
@@ -1249,16 +1713,16 @@ export function MapViewport({
           <div className="relative">
             <form
               onSubmit={handleSearch}
-              className="flex items-center bg-white border border-slate-300 rounded-md shadow-xs overflow-hidden"
+              className="flex items-center bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md shadow-xs overflow-hidden"
             >
-              <Search className="w-3.5 h-3.5 text-slate-400 ml-2.5 shrink-0" />
+              <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 ml-2.5 shrink-0" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => setSearchOpen(true)}
                 placeholder="Search place or lat, lng"
-                className="w-52 sm:w-60 px-2 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                className="w-52 sm:w-60 px-2 py-1.5 text-xs bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
               />
               {searchQuery && (
                 <button
@@ -1268,7 +1732,7 @@ export function MapViewport({
                     setSearchResults([]);
                   }}
                   aria-label="Clear search"
-                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -1276,20 +1740,20 @@ export function MapViewport({
             </form>
 
             {searchOpen && (searchResults.length > 0 || isSearching || !searchQuery.trim()) && (
-              <div className="absolute top-full left-0 mt-1 w-72 bg-white border border-slate-200 rounded-md shadow-md overflow-hidden z-50">
+              <div className="absolute top-full left-0 mt-1 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md shadow-md overflow-hidden z-50">
                 {isSearching ? (
-                  <div className="px-3 py-2.5 text-xs text-slate-500">Searching coordinates…</div>
+                  <div className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">Searching coordinates…</div>
                 ) : searchResults.length > 0 ? (
-                  <ul className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto">
                     {searchResults.map((item, idx) => (
                       <li key={idx}>
                         <button
                           type="button"
                           onClick={() => selectSearchResult(item)}
-                          className="w-full text-left px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+                          className="w-full text-left px-3 py-2 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                         >
-                          <div className="font-medium text-slate-900 truncate">{item.name}</div>
-                          <div className="font-mono text-[11px] text-slate-400 tabular-nums mt-0.5">
+                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate">{item.name}</div>
+                          <div className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums mt-0.5">
                             {formatCoord(item.lat, 'lat')} · {formatCoord(item.lng, 'lng')}
                           </div>
                         </button>
@@ -1298,7 +1762,7 @@ export function MapViewport({
                   </ul>
                 ) : (
                   <div className="py-1.5">
-                    <div className="px-3 py-1 text-[11px] font-medium text-slate-400">
+                    <div className="px-3 py-1 text-[11px] font-medium text-slate-400 dark:text-slate-500">
                       Quick US 3DEP 1m Presets
                     </div>
                     {PRESET_LOCATIONS.map((loc) => (
@@ -1309,10 +1773,10 @@ export function MapViewport({
                           mapRef.current?.setView([loc.lat, loc.lng], loc.zoom);
                           setSearchOpen(false);
                         }}
-                        className="w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                        className="w-full text-left px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between cursor-pointer"
                       >
                         <span>{loc.name}</span>
-                        <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                        <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
                           {loc.lat.toFixed(2)}, {loc.lng.toFixed(2)}
                         </span>
                       </button>
@@ -1324,7 +1788,7 @@ export function MapViewport({
           </div>
 
           {/* Interactive Map Tool Strip */}
-          <div className="flex items-center bg-white border border-slate-300 rounded-md shadow-xs p-0.5 gap-0.5">
+          <div className="flex items-center bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md shadow-xs p-0.5 gap-0.5">
             {(
               [
                 { id: 'pan', label: 'Pan', icon: MousePointer2 },
@@ -1344,8 +1808,8 @@ export function MapViewport({
                   title={tool.label}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                      ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
@@ -1358,7 +1822,7 @@ export function MapViewport({
 
         {/* Active Mode Prompt Bar */}
         {toolMode === 'select-aoi' && (
-          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 dark:border dark:border-slate-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
             <span>Click and drag on the map to define an Area of Interest</span>
             <button
               type="button"
@@ -1371,7 +1835,7 @@ export function MapViewport({
         )}
 
         {toolMode === 'select-parcels' && (
-          <div className="inline-flex items-center gap-3 self-start bg-teal-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+          <div className="inline-flex items-center gap-3 self-start bg-teal-900 dark:border dark:border-teal-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
             <span>Click and drag a box on the map to select multiple parcels</span>
             <button
               type="button"
@@ -1384,7 +1848,7 @@ export function MapViewport({
         )}
 
         {(toolMode === 'draw-line' || toolMode === 'draw-polygon') && (
-          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 dark:border dark:border-slate-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
             <span>
               Click to add vertices ({draftPoints.length} placed)
               {lastDraftElevLabel && (
@@ -1417,8 +1881,50 @@ export function MapViewport({
         )}
 
         {toolMode === 'draw-marker' && (
-          <div className="inline-flex items-center gap-3 self-start bg-slate-900 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 dark:border dark:border-slate-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
             <span>Click anywhere on the map to place a waypoint (samples USGS 3DEP 1m DEM)</span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="text-slate-300 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {toolMode === 'deed-move' && (
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 dark:border dark:border-slate-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>Click and drag anywhere on the map to slide the active deed tract onto topography</span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="px-2 py-0.5 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        )}
+
+        {toolMode === 'deed-snap' && (
+          <div className="inline-flex items-center gap-3 self-start bg-amber-900 dark:border dark:border-amber-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>
+              Click a parcel corner, drawn vertex, deed corner, or map point to snap{' '}
+              {deedSnapVertexIndex === 0 ? 'POB (Corner 1)' : `Corner ${deedSnapVertexIndex + 1}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => onChangeToolMode('pan')}
+              className="text-amber-200 hover:text-white underline cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+        {toolMode === 'deed-set-pob' && (
+          <div className="inline-flex items-center gap-3 self-start bg-slate-900 dark:border dark:border-slate-700 text-white text-xs px-3 py-1.5 rounded-md shadow-sm">
+            <span>Click anywhere on the map (or near a corner to snap) to set the Point of Beginning</span>
             <button
               type="button"
               onClick={() => onChangeToolMode('pan')}
@@ -1431,28 +1937,28 @@ export function MapViewport({
       </div>
 
       {/* Bottom-Left Live Coordinate & Scale Telemetry HUD */}
-      <div className="absolute bottom-3.5 left-3.5 z-[400] bg-white/95 border border-slate-300 rounded-md px-3 py-1.5 shadow-xs flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700 font-mono tabular-nums max-w-[calc(100%-70px)]">
+      <div className="absolute bottom-3.5 left-3.5 z-[400] bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md px-3 py-1.5 shadow-xs flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-700 dark:text-slate-200 font-mono tabular-nums max-w-[calc(100%-70px)]">
         <span>
           {formatCoord(cursorCoords.lat, 'lat')}, {formatCoord(cursorCoords.lng, 'lng')}
         </span>
         {cursorProjectedLabel && (
           <>
-            <span className="text-slate-300" aria-hidden="true">
+            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
               |
             </span>
-            <span className="text-blue-800">{cursorProjectedLabel}</span>
+            <span className="text-blue-800 dark:text-blue-400">{cursorProjectedLabel}</span>
           </>
         )}
-        <span className="text-slate-300" aria-hidden="true">
+        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
           |
         </span>
         <span>
           Zoom {mapZoom}
           {mapZoom > baseLayer.maxZoom && (
-            <span className="text-slate-400"> (overzoom)</span>
+            <span className="text-slate-400 dark:text-slate-500"> (overzoom)</span>
           )}
         </span>
-        <span className="text-slate-300" aria-hidden="true">
+        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
           |
         </span>
         <span>~1:{approxScale.toLocaleString()}</span>
@@ -1460,13 +1966,13 @@ export function MapViewport({
 
       {/* Bottom-Right Map Navigation Controls */}
       <div className="absolute bottom-8 right-3.5 z-[400] flex flex-col gap-1.5">
-        <div className="flex flex-col bg-white border border-slate-300 rounded-md shadow-xs overflow-hidden divide-y divide-slate-200">
+        <div className="flex flex-col bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md shadow-xs overflow-hidden divide-y divide-slate-200 dark:divide-slate-800">
           <button
             type="button"
             onClick={() => mapRef.current?.zoomIn()}
             aria-label="Zoom in"
             title="Zoom in"
-            className="w-9 h-9 flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+            className="w-9 h-9 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
           </button>
@@ -1475,7 +1981,7 @@ export function MapViewport({
             onClick={() => mapRef.current?.zoomOut()}
             aria-label="Zoom out"
             title="Zoom out"
-            className="w-9 h-9 flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+            className="w-9 h-9 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <Minus className="w-4 h-4" />
           </button>
@@ -1489,7 +1995,7 @@ export function MapViewport({
           }}
           aria-label="Center print frame on view"
           title="Center print frame here"
-          className="w-9 h-9 bg-white border border-slate-300 rounded-md shadow-xs flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+          className="w-9 h-9 bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md shadow-xs flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
         >
           <Frame className="w-4 h-4" />
         </button>
@@ -1501,7 +2007,7 @@ export function MapViewport({
           }}
           aria-label="Reset view to United States"
           title="Reset view to United States"
-          className="w-9 h-9 bg-white border border-slate-300 rounded-md shadow-xs flex items-center justify-center text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+          className="w-9 h-9 bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-md shadow-xs flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
         >
           <Compass className="w-4 h-4" />
         </button>

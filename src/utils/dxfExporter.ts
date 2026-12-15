@@ -359,6 +359,23 @@ export function buildDxfString(options: DxfExportOptions): string {
     spanY: number;
     ownerText: string;
   }> = [];
+  const deedCallLabels: Array<{
+    x: number;
+    y: number;
+    z: number;
+    angleDeg: number;
+    segLen: number;
+    text: string;
+  }> = [];
+  const deedTractLabels: Array<{
+    cx: number;
+    cy: number;
+    z: number;
+    spanX: number;
+    spanY: number;
+    title: string;
+    acreageText: string;
+  }> = [];
   let parcelBlockCounter = 0;
 
   const appendXdata = (target: string[], xdataPairs?: Array<[string, string]>) => {
@@ -457,13 +474,17 @@ export function buildDxfString(options: DxfExportOptions): string {
     if (!geom) continue;
     const props = (feature.properties || {}) as Record<string, unknown>;
     const isContour = layer.kind === 'contours';
+    const isDeed = layer.kind === 'deed';
     const isParcel = layer.kind === 'parcels' || props.parcelId !== undefined;
     const isIndex = Boolean(props.isIndex);
+    const deedRole = isDeed ? String(props.deedRole || '') : '';
     const fallbackZ = getElevationInUnit(props, linearUnit);
     const dxfLayer = isContour
       ? isIndex
         ? 'CONTOUR_INDEX'
         : 'CONTOUR_INTERMEDIATE'
+      : isDeed
+      ? 'DEED_BOUNDARIES'
       : isParcel
       ? 'PARCEL_BOUNDARIES'
       : 'VECTOR_FEATURES';
@@ -481,6 +502,31 @@ export function buildDxfString(options: DxfExportOptions): string {
         .filter((p): p is [number, number, number] => p !== null);
       const headerZ = projected.length > 0 ? projected[0][2] : fallbackZ;
       emitElevatedPolyline(projected, headerZ, dxfLayer, false);
+
+      if (includeLabels && isDeed && deedRole === 'call' && projected.length >= 2 && props.platLabel) {
+        const p1 = projected[0];
+        const p2 = projected[projected.length - 1];
+        const dx = p2[0] - p1[0];
+        const dy = p2[1] - p1[1];
+        const segLen = Math.hypot(dx, dy);
+        if (segLen > 1e-7) {
+          let angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
+          if (angleDeg > 90) angleDeg -= 180;
+          if (angleDeg < -90) angleDeg += 180;
+          // AutoCAD R12 degree symbol is %%d
+          const cadText = sanitizeDxfText(String(props.platLabel).replace(/°/g, '%%d'), 96);
+          if (cadText) {
+            deedCallLabels.push({
+              x: (p1[0] + p2[0]) / 2,
+              y: (p1[1] + p2[1]) / 2,
+              z: headerZ,
+              angleDeg,
+              segLen,
+              text: cadText,
+            });
+          }
+        }
+      }
 
       if (includeLabels && isContour && isIndex && projected.length >= 6) {
         const midIdx = Math.floor(projected.length / 2);
@@ -647,6 +693,23 @@ export function buildDxfString(options: DxfExportOptions): string {
         for (const ringEntry of projectedRings) {
           emitElevatedPolyline(ringEntry.pts, ringEntry.pts[0][2], dxfLayer, true);
         }
+        if (includeLabels && isDeed && deedRole === 'boundary' && largestOuter) {
+          const { cx, cy, spanX, spanY } = computePolygonCentroidAndSpan(largestOuter);
+          const titleStr = sanitizeDxfText(props.tractName || props.name || layer.name, 96);
+          const acNum = Number(props.acreage);
+          const acStr = Number.isFinite(acNum) && acNum > 0 ? `${acNum.toFixed(2)} Acres` : '';
+          if (titleStr) {
+            deedTractLabels.push({
+              cx,
+              cy,
+              z: fallbackZ,
+              spanX,
+              spanY,
+              title: titleStr,
+              acreageText: acStr,
+            });
+          }
+        }
       }
     }
   }
@@ -713,6 +776,90 @@ export function buildDxfString(options: DxfExportOptions): string {
     }
   }
 
+  // Emit rotated bearing & distance call TEXT labels on DEED_LABELS
+  if (includeLabels && deedCallLabels.length > 0 && Number.isFinite(minX)) {
+    const globalSpan = Math.max(maxX - minX, maxY - minY, 1);
+    const defaultH =
+      options.labelHeight && options.labelHeight > 0
+        ? options.labelHeight
+        : crs.isGeographic
+        ? globalSpan * 0.009
+        : Math.max(linearUnit === 'us-ft' ? 4 : 1.2, Math.min(globalSpan * 0.015, linearUnit === 'us-ft' ? 28 : 8.5));
+
+    for (const lbl of deedCallLabels) {
+      const h = Math.min(defaultH, Math.max(defaultH * 0.45, lbl.segLen * 0.075));
+      const rad = (lbl.angleDeg * Math.PI) / 180;
+      // Slight perpendicular offset so text sits cleanly above the line
+      const offX = -Math.sin(rad) * (h * 0.9);
+      const offY = Math.cos(rad) * (h * 0.9);
+      const lx = lbl.x + offX;
+      const ly = lbl.y + offY;
+      entityLines.push(
+        '0', 'TEXT',
+        '8', 'DEED_LABELS',
+        '10', fmtNum(lx, xyDecimals),
+        '20', fmtNum(ly, xyDecimals),
+        '30', fmtNum(lbl.z, zDecimals),
+        '40', fmtNum(h, xyDecimals),
+        '1', lbl.text,
+        '50', fmtNum(lbl.angleDeg, 2),
+        '72', '1',
+        '73', '2',
+        '11', fmtNum(lx, xyDecimals),
+        '21', fmtNum(ly, xyDecimals),
+        '31', fmtNum(lbl.z, zDecimals)
+      );
+    }
+  }
+
+  // Emit tract name & acreage TEXT labels at centroid on DEED_LABELS
+  if (includeLabels && deedTractLabels.length > 0 && Number.isFinite(minX)) {
+    const globalSpan = Math.max(maxX - minX, maxY - minY, 1);
+    for (const tr of deedTractLabels) {
+      const localSpan = Math.max(Math.min(tr.spanX, tr.spanY), globalSpan * 0.05);
+      const baseH = crs.isGeographic
+        ? Math.min(globalSpan * 0.014, localSpan * 0.075)
+        : Math.max(
+            linearUnit === 'us-ft' ? 5 : 1.5,
+            Math.min(localSpan * 0.075, globalSpan * 0.022)
+          );
+      const titleY = tr.acreageText ? tr.cy + baseH * 0.75 : tr.cy;
+      entityLines.push(
+        '0', 'TEXT',
+        '8', 'DEED_LABELS',
+        '10', fmtNum(tr.cx, xyDecimals),
+        '20', fmtNum(titleY, xyDecimals),
+        '30', fmtNum(tr.z, zDecimals),
+        '40', fmtNum(baseH, xyDecimals),
+        '1', tr.title,
+        '50', '0.0',
+        '72', '1',
+        '73', '2',
+        '11', fmtNum(tr.cx, xyDecimals),
+        '21', fmtNum(titleY, xyDecimals),
+        '31', fmtNum(tr.z, zDecimals)
+      );
+      if (tr.acreageText) {
+        const subY = tr.cy - baseH * 0.75;
+        entityLines.push(
+          '0', 'TEXT',
+          '8', 'DEED_LABELS',
+          '10', fmtNum(tr.cx, xyDecimals),
+          '20', fmtNum(subY, xyDecimals),
+          '30', fmtNum(tr.z, zDecimals),
+          '40', fmtNum(baseH * 0.85, xyDecimals),
+          '1', tr.acreageText,
+          '50', '0.0',
+          '72', '1',
+          '73', '2',
+          '11', fmtNum(tr.cx, xyDecimals),
+          '21', fmtNum(subY, xyDecimals),
+          '31', fmtNum(tr.z, zDecimals)
+        );
+      }
+    }
+  }
+
   if (!Number.isFinite(minX)) {
     minX = 0;
     maxX = 100;
@@ -755,7 +902,7 @@ export function buildDxfString(options: DxfExportOptions): string {
 
     '0', 'TABLE',
     '2', 'LAYER',
-    '70', '7',
+    '70', '9',
     ...buildR12Layer('0', 7),
     ...buildR12Layer('CONTOUR_INDEX', 34),
     ...buildR12Layer('CONTOUR_INTERMEDIATE', 42),
@@ -763,6 +910,8 @@ export function buildDxfString(options: DxfExportOptions): string {
     ...buildR12Layer('VECTOR_FEATURES', 5),
     ...buildR12Layer('PARCEL_BOUNDARIES', 5),
     ...buildR12Layer('PARCEL_LABELS', 7),
+    ...buildR12Layer('DEED_BOUNDARIES', 1),
+    ...buildR12Layer('DEED_LABELS', 7),
     '0', 'ENDTAB',
 
     '0', 'TABLE',

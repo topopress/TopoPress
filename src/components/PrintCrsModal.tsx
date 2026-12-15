@@ -153,19 +153,19 @@ export function PrintCrsModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[1200] bg-slate-950/65 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[1200] bg-slate-950/65 dark:bg-slate-950/80 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="print-crs-heading"
     >
-      <div className="bg-white border border-slate-200 rounded-lg shadow-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4 shrink-0">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
-            <h2 id="print-crs-heading" className="text-sm font-semibold text-slate-900">
+            <h2 id="print-crs-heading" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Print Map Coordinate System &amp; Border Ticks
             </h2>
-            <p className="text-xs text-slate-500 font-mono tabular-nums mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
               WGS 84 + {catalog.length.toLocaleString()} official NAD83 &amp; NAD27 systems · Border units:{' '}
               {draftCrs.isGeographic ? 'Degrees' : unitSystem === 'imperial' ? 'US Survey Feet (ftUS)' : 'Meters (m)'}
             </p>
@@ -174,7 +174,7 @@ export function PrintCrsModal({
             type="button"
             onClick={onClose}
             aria-label="Close coordinate system dialog"
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+            className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -188,29 +188,29 @@ export function PrintCrsModal({
             onClick={() => setDraftCrs(DEFAULT_WGS84_CRS)}
             className={`w-full text-left px-3 py-2.5 rounded-md border flex items-center justify-between gap-3 transition-colors cursor-pointer ${
               draftCrs.code === DEFAULT_WGS84_CRS.code
-                ? 'bg-blue-50 border-blue-500 text-slate-900'
-                : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
+                ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-500 text-slate-900 dark:text-slate-100'
+                : 'bg-slate-50/70 dark:bg-slate-800/60 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
             <div className="flex items-center gap-2.5 min-w-0">
-              <Globe className="w-4 h-4 text-blue-700 shrink-0" />
+              <Globe className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
               <div className="min-w-0">
                 <div className="text-xs font-semibold truncate">{DEFAULT_WGS84_CRS.name}</div>
-                <div className="text-[11px] font-mono text-slate-500">
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                   EPSG:4326 · Standard latitude/longitude degree border ticks
                 </div>
               </div>
             </div>
             {draftCrs.code === DEFAULT_WGS84_CRS.code && (
-              <Check className="w-4 h-4 text-blue-700 shrink-0" />
+              <Check className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
             )}
           </button>
 
           {/* Local Recommendations */}
           {recommended.length > 0 && (
-            <div className="pt-3 border-t border-slate-200 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900">
-                <Sparkles className="w-3.5 h-3.5 text-blue-700" />
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                <Sparkles className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                 <span>Recommended NAD83 &amp; NAD27 Zones for Print Frame</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
@@ -223,12 +223,12 @@ export function PrintCrsModal({
                       onClick={() => setDraftCrs(toSelection(crs))}
                       className={`text-left px-2.5 py-1.5 rounded-md border text-xs transition-colors cursor-pointer ${
                         active
-                          ? 'bg-blue-50 border-blue-500 text-slate-900'
-                          : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
+                          ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-500 text-slate-900 dark:text-slate-100'
+                          : 'bg-slate-50/70 dark:bg-slate-800/60 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                       }`}
                     >
                       <div className="font-medium truncate">{crs.name}</div>
-                      <div className="text-[11px] font-mono text-slate-500">
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                         {crs.code} · {crs.category === 'utm' ? 'UTM' : 'State Plane'}
                       </div>
                     </button>
@@ -239,18 +239,18 @@ export function PrintCrsModal({
           )}
 
           {/* Full Catalog Search */}
-          <div className="pt-3 border-t border-slate-200 space-y-2.5">
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-semibold text-slate-900">
+              <label className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 All NAD83 &amp; NAD27 Coordinate Systems
               </label>
-              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {filtered.length.toLocaleString()} matching
               </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex p-0.5 bg-slate-100 rounded-md">
+              <div className="inline-flex p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md">
                 {(['ALL', 'NAD83', 'NAD27'] as const).map((d) => (
                   <button
                     key={d}
@@ -258,8 +258,8 @@ export function PrintCrsModal({
                     onClick={() => setDatumFilter(d)}
                     className={`px-2.5 py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
                       datumFilter === d
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     {d === 'ALL' ? 'All NAD' : d}
@@ -272,7 +272,7 @@ export function PrintCrsModal({
                 onChange={(e) =>
                   setCategoryFilter(e.target.value as 'all' | 'state-plane' | 'utm' | 'geographic')
                 }
-                className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                className="px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
                 <option value="all">All Projections</option>
                 <option value="state-plane">State Plane &amp; Regional</option>
@@ -281,30 +281,30 @@ export function PrintCrsModal({
               </select>
 
               <div className="relative flex-1 min-w-[180px]">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Filter by state, zone, HARN, 2011, or EPSG…"
-                  className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
               </div>
             </div>
 
-            <div className="border border-slate-200 rounded-md overflow-hidden">
+            <div className="border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden bg-white dark:bg-slate-950/50">
               {loading ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   Loading official NAD83 &amp; NAD27 coordinate systems…
                 </div>
               ) : loadError ? (
-                <div className="p-4 text-xs text-rose-700 bg-rose-50">{loadError}</div>
+                <div className="p-4 text-xs text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50">{loadError}</div>
               ) : visibleList.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   No coordinate systems match &ldquo;{search}&rdquo;.
                 </div>
               ) : (
-                <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 sidebar-scroll">
+                <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 sidebar-scroll">
                   {visibleList.map((crs) => {
                     const isSelected = crs.code === draftCrs.code;
                     return (
@@ -313,12 +313,14 @@ export function PrintCrsModal({
                         type="button"
                         onClick={() => setDraftCrs(toSelection(crs))}
                         className={`w-full text-left px-3 py-2 flex items-center justify-between gap-3 text-xs transition-colors cursor-pointer ${
-                          isSelected ? 'bg-blue-50 text-slate-900' : 'hover:bg-slate-50 text-slate-700'
+                          isSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/60 text-slate-900 dark:text-slate-100'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-200'
                         }`}
                       >
                         <div className="min-w-0">
                           <div className="font-medium truncate">{crs.name}</div>
-                          <div className="text-[11px] text-slate-500 font-mono">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                             {crs.code} · {crs.datum} ·{' '}
                             {crs.category === 'utm'
                               ? 'UTM'
@@ -327,12 +329,12 @@ export function PrintCrsModal({
                               : 'State Plane / Local'}
                           </div>
                         </div>
-                        {isSelected && <Check className="w-4 h-4 text-blue-700 shrink-0" />}
+                        {isSelected && <Check className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />}
                       </button>
                     );
                   })}
                   {filtered.length > visibleList.length && (
-                    <div className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 text-center">
+                    <div className="px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900 text-center">
                       Showing first {visibleList.length} of {filtered.length.toLocaleString()} systems — type above to narrow results.
                     </div>
                   )}
@@ -343,16 +345,16 @@ export function PrintCrsModal({
 
           {/* Live Projected Border Preview */}
           {previewExtents && (
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-md space-y-1">
+            <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-1">
               <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-slate-900 truncate">
+                <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
                   Selected: {draftCrs.name}
                 </span>
-                <span className="font-mono text-[11px] text-blue-700 shrink-0">
+                <span className="font-mono text-[11px] text-blue-700 dark:text-blue-400 shrink-0">
                   {draftCrs.code}
                 </span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] font-mono tabular-nums text-slate-600">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
                 <span>
                   {draftCrs.isGeographic ? 'Lon' : 'Easting (E)'}:{' '}
                   {previewExtents.minX.toLocaleString(undefined, {
@@ -381,15 +383,15 @@ export function PrintCrsModal({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-white flex items-center justify-between gap-3 shrink-0">
-          <span className="text-xs text-slate-500">
+        <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 shrink-0">
+          <span className="text-xs text-slate-500 dark:text-slate-400">
             Map neatline tick marks &amp; grid lines will render in the selected projection.
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+              className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
             >
               Cancel
             </button>
@@ -399,7 +401,7 @@ export function PrintCrsModal({
                 onSelect(draftCrs);
                 onClose();
               }}
-              className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Apply Projection
             </button>

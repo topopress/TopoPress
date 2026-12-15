@@ -1,4 +1,4 @@
-export type WorkspaceTab = 'layers' | 'print' | 'export' | 'contours' | 'parcels';
+export type WorkspaceTab = 'layers' | 'print' | 'export' | 'contours' | 'parcels' | 'deeds';
 
 export type MapToolMode =
   | 'pan'
@@ -6,7 +6,10 @@ export type MapToolMode =
   | 'select-parcels'
   | 'draw-marker'
   | 'draw-line'
-  | 'draw-polygon';
+  | 'draw-polygon'
+  | 'deed-set-pob'
+  | 'deed-move'
+  | 'deed-snap';
 
 export interface BoundingBox {
   north: number;
@@ -140,7 +143,39 @@ export interface DownloadedTileSet {
   opacity: number;
 }
 
-export type VectorLayerKind = 'contours' | 'imported' | 'drawn' | 'parcels';
+export type VectorLayerKind = 'contours' | 'imported' | 'drawn' | 'parcels' | 'deed';
+
+export type DeedDistanceUnit = 'ft' | 'poles' | 'chains' | 'm';
+
+export interface DeedCall {
+  id: string;
+  /** Carlson Survey QDD.MMSS format (1=NE, 2=SE, 3=SW, 4=NW), e.g. "145.3015" = N 45°30'15" E */
+  bearing: string;
+  /** Distance in the call's unit (or tract default unit) */
+  distance: number;
+  /** Optional per-call distance unit override */
+  unit?: DeedDistanceUnit;
+  /** Optional surveyor monument / corner note (e.g. "to iron pin", "to white oak") */
+  note?: string;
+}
+
+export interface DeedTractData {
+  id: string;
+  name: string;
+  pob: { lat: number; lng: number };
+  distanceUnit: DeedDistanceUnit;
+  /** Bearing rotation / magnetic declination adjustment in decimal degrees (+ = clockwise / East) */
+  rotationDeg: number;
+  /** Whether to auto-draw closing line back to POB */
+  closed: boolean;
+  /** Show recorded-plat bearing & distance labels on every line */
+  showCallLabels: boolean;
+  /** Show tract name & acreage label at centroid */
+  showTractLabel: boolean;
+  /** Optional deed book/page or grantor notes */
+  notes?: string;
+  calls: DeedCall[];
+}
 
 export interface GeoJsonFeature {
   type: 'Feature';
@@ -174,6 +209,7 @@ export interface VectorLayer {
     minElevation?: number;
     maxElevation?: number;
     featureCount?: number;
+    deedTract?: DeedTractData;
   };
 }
 

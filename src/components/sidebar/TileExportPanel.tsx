@@ -68,12 +68,12 @@ export function TileExportPanel({
       {/* Area of Interest Selection */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-slate-900">Area of Interest (AOI)</h2>
+          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Area of Interest (AOI)</h2>
           {aoiBounds && (
             <button
               type="button"
               onClick={() => onSetAoiBounds(null)}
-              className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-600 cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
             >
               <X className="w-3 h-3" /> Clear
             </button>
@@ -83,7 +83,7 @@ export function TileExportPanel({
         <button
           type="button"
           onClick={onStartDrawAoi}
-          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors cursor-pointer"
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800/80 rounded-md transition-colors cursor-pointer"
         >
           <SquareDashed className="w-4 h-4" />
           Draw Selection Box on Map
@@ -92,14 +92,14 @@ export function TileExportPanel({
         <button
           type="button"
           onClick={onUseViewportAsAoi}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors cursor-pointer"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors cursor-pointer"
         >
           <Globe className="w-3.5 h-3.5" />
           Current Map View
         </button>
 
         {aoiBounds ? (
-          <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 font-mono tabular-nums text-[11px] text-slate-600">
+          <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-1.5 font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-400">
             <div className="flex justify-between">
               <span>N {aoiBounds.north.toFixed(5)}°</span>
               <span>S {aoiBounds.south.toFixed(5)}°</span>
@@ -108,26 +108,26 @@ export function TileExportPanel({
               <span>W {aoiBounds.west.toFixed(5)}°</span>
               <span>E {aoiBounds.east.toFixed(5)}°</span>
             </div>
-            <div className="pt-1 border-t border-slate-200 flex justify-between text-slate-800 font-medium">
+            <div className="pt-1 border-t border-slate-200 dark:border-slate-700 flex justify-between text-slate-800 dark:text-slate-200 font-medium">
               <span>Selected Area</span>
               <span>{calculateAreaSqKm(aoiBounds).toFixed(2)} km²</span>
             </div>
           </div>
         ) : (
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-slate-500 dark:text-slate-400">
             Draw a bounding box or use the current map view to calculate tiles for MBTiles and KMZ export.
           </p>
         )}
       </div>
 
       {/* Source & Package Name */}
-      <div className="pt-4 border-t border-slate-200 space-y-3">
+      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
         <div>
-          <label className="block text-xs font-semibold text-slate-900 mb-1.5">Map Data Source</label>
+          <label className="block text-xs font-semibold text-slate-900 dark:text-slate-100 mb-1.5">Map Data Source</label>
           <select
             value={config.sourceId}
             onChange={(e) => onChange({ sourceId: e.target.value })}
-            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
           >
             {baseSources.map((s) => (
               <option key={s.id} value={s.id}>
@@ -138,23 +138,23 @@ export function TileExportPanel({
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Package Name</label>
+          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Package Name</label>
           <input
             type="text"
             value={config.packageName}
             onChange={(e) => onChange({ packageName: e.target.value })}
             placeholder="e.g. TopoPress Map"
-            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
         </div>
 
         {visibleRasterCount > 0 && (
-          <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer pt-1">
+          <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
             <input
               type="checkbox"
               checked={config.bakeRasters}
               onChange={(e) => onChange({ bakeRasters: e.target.checked })}
-              className="mt-0.5 accent-blue-700 cursor-pointer"
+              className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
             />
             <span>
               Bake {visibleRasterCount} visible imagery overlay{visibleRasterCount > 1 ? 's' : ''} into MBTiles &amp; KMZ exports
@@ -164,17 +164,17 @@ export function TileExportPanel({
       </div>
 
       {/* MBTiles Zoom Range */}
-      <div className="pt-4 border-t border-slate-200 space-y-3">
+      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold text-slate-900">MBTiles &amp; Offline Cache</h3>
-          <span className="text-xs font-mono tabular-nums text-slate-600">
+          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">MBTiles &amp; Offline Cache</h3>
+          <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
             z{config.minZoom} – z{config.maxZoom}
           </span>
         </div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
-            <label className="block text-[11px] text-slate-500 mb-1">Min Zoom</label>
+            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Min Zoom</label>
             <input
               type="number"
               min={1}
@@ -184,11 +184,11 @@ export function TileExportPanel({
                 const v = Math.max(1, Math.min(maxAllowedZoom, Number(e.target.value)));
                 onChange({ minZoom: v, maxZoom: Math.max(v, config.maxZoom) });
               }}
-              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
           <div>
-            <label className="block text-[11px] text-slate-500 mb-1">Max Zoom</label>
+            <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max Zoom</label>
             <input
               type="number"
               min={config.minZoom}
@@ -198,30 +198,30 @@ export function TileExportPanel({
                 const v = Math.max(config.minZoom, Math.min(maxAllowedZoom, Number(e.target.value)));
                 onChange({ maxZoom: v });
               }}
-              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+              className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
         </div>
 
         <div className="flex items-center justify-between text-xs font-mono tabular-nums">
-          <span className="text-slate-500">Tile Estimate</span>
-          <span className={tooManyMbtiles ? 'text-rose-600 font-semibold' : 'text-slate-900 font-medium'}>
+          <span className="text-slate-500 dark:text-slate-400">Tile Estimate</span>
+          <span className={tooManyMbtiles ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-900 dark:text-slate-100 font-medium'}>
             {tileStats.totalCount.toLocaleString()} tiles · ~{formatBytes(estBytes)}
           </span>
         </div>
 
         {exceedsNativeZoom && (
-          <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+          <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded px-2.5 py-1.5">
             {selectedSource?.name} natively serves up to z{nativeMaxZoom}; tiles above z{nativeMaxZoom} will be included where available.
           </p>
         )}
 
         {tooManyMbtiles ? (
-          <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+          <p className="text-[11px] text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded px-2.5 py-1.5">
             MBTiles export limit is {MAX_MBTILES_TILES.toLocaleString()} tiles. Reduce Max Zoom or select a smaller area.
           </p>
         ) : tooManyLocalTiles ? (
-          <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5">
             Local browser cache supports up to {MAX_LOCAL_CACHE_TILES.toLocaleString()} tiles. Use Export .mbtiles for up to {MAX_MBTILES_TILES.toLocaleString()} tiles.
           </p>
         ) : null}
@@ -231,7 +231,7 @@ export function TileExportPanel({
             type="button"
             disabled={!aoiBounds || tooManyLocalTiles || isBusy}
             onClick={onDownloadOfflineOnly}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
           >
             <HardDriveDownload className="w-3.5 h-3.5" />
             Cache Locally
@@ -240,7 +240,7 @@ export function TileExportPanel({
             type="button"
             disabled={!aoiBounds || tooManyMbtiles || isBusy}
             onClick={onDownloadAndExportMbtiles}
-            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             Export .mbtiles
@@ -249,12 +249,12 @@ export function TileExportPanel({
       </div>
 
       {/* KMZ Imagery Export */}
-      <div className="pt-4 border-t border-slate-200 space-y-3">
+      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold text-slate-900">KMZ GroundOverlay Imagery</h3>
+          <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">KMZ GroundOverlay Imagery</h3>
           <span
             className={`text-[11px] font-mono tabular-nums ${
-              tooManyKmzTiles ? 'text-rose-600 font-semibold' : 'text-slate-500'
+              tooManyKmzTiles ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-500 dark:text-slate-400'
             }`}
           >
             {kmzStats.totalCount.toLocaleString()} base tiles
@@ -262,7 +262,7 @@ export function TileExportPanel({
         </div>
 
         <div className="flex items-center justify-between gap-3">
-          <label htmlFor="kmz-zoom" className="text-xs text-slate-600">
+          <label htmlFor="kmz-zoom" className="text-xs text-slate-600 dark:text-slate-400">
             KMZ Detail Zoom
           </label>
           <input
@@ -274,13 +274,13 @@ export function TileExportPanel({
             onChange={(e) =>
               onChange({ kmzZoom: Math.max(1, Math.min(maxAllowedZoom, Number(e.target.value))) })
             }
-            className="w-20 px-2.5 py-1 text-xs font-mono tabular-nums border border-slate-300 rounded-md"
+            className="w-20 px-2.5 py-1 text-xs font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
         </div>
 
         <div className="flex items-center justify-between text-xs font-mono tabular-nums">
-          <span className="text-slate-500">Est. KMZ Size</span>
-          <span className={tooManyKmzTiles ? 'text-rose-600 font-semibold' : 'text-slate-900 font-medium'}>
+          <span className="text-slate-500 dark:text-slate-400">Est. KMZ Size</span>
+          <span className={tooManyKmzTiles ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-900 dark:text-slate-100 font-medium'}>
             {aoiBounds
               ? `~${formatBytes(estKmzBytes)} · ${formatBytes(MAX_KMZ_BYTES)} cap`
               : `Up to ${formatBytes(MAX_KMZ_BYTES)}`}
@@ -288,23 +288,23 @@ export function TileExportPanel({
         </div>
 
         <div className="space-y-1.5">
-          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
             <input
               type="checkbox"
               checked={config.kmzBurnVectors}
               onChange={(e) => onChange({ kmzBurnVectors: e.target.checked })}
-              className="accent-blue-700 cursor-pointer"
+              className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
             />
             <span>Burn visible vector &amp; contour layers onto KMZ imagery</span>
           </label>
 
           {config.kmzBurnVectors && (
-            <label className="flex items-center gap-2 pl-5 text-xs text-slate-600 cursor-pointer">
+            <label className="flex items-center gap-2 pl-5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
               <input
                 type="checkbox"
                 checked={config.kmzIncludeContourLabels}
                 onChange={(e) => onChange({ kmzIncludeContourLabels: e.target.checked })}
-                className="accent-blue-700 cursor-pointer"
+                className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
               />
               <span>Include index contour elevation labels</span>
             </label>
@@ -312,11 +312,11 @@ export function TileExportPanel({
         </div>
 
         {tooManyKmzTiles ? (
-          <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5">
+          <p className="text-[11px] text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded px-2.5 py-1.5">
             KMZ detail zoom exceeds {MAX_KMZ_TILES.toLocaleString()} base tiles (30 MB cap). Lower KMZ Detail Zoom or shrink the area.
           </p>
         ) : kmzStats.totalCount > 1440 ? (
-          <p className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5">
             Adaptive JPEG compression will automatically keep the exported .kmz under 30 MB.
           </p>
         ) : null}
@@ -325,7 +325,7 @@ export function TileExportPanel({
           type="button"
           disabled={!aoiBounds || tooManyKmzTiles || isBusy}
           onClick={onExportKmz}
-          className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
           Export .kmz Imagery
@@ -335,7 +335,7 @@ export function TileExportPanel({
       {/* Live Progress / Error */}
       {progressLabel && (
         <div className="space-y-1.5 pt-2">
-          <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
             <span className="truncate">{progressLabel}</span>
             <div className="flex items-center gap-2 shrink-0">
               <span>{progressPct}%</span>
@@ -343,16 +343,16 @@ export function TileExportPanel({
                 <button
                   type="button"
                   onClick={onCancelExport}
-                  className="text-rose-600 hover:text-rose-800 font-sans font-medium underline cursor-pointer"
+                  className="text-rose-600 hover:text-rose-800 dark:text-rose-400 dark:hover:text-rose-300 font-sans font-medium underline cursor-pointer"
                 >
                   Cancel
                 </button>
               )}
             </div>
           </div>
-          <div className="h-1.5 bg-slate-200 rounded-full overflow-hidden">
+          <div className="h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
             <div
-              className="h-full bg-blue-700 transition-all duration-150"
+              className="h-full bg-blue-700 dark:bg-blue-500 transition-all duration-150"
               style={{ width: `${progressPct}%` }}
             />
           </div>
@@ -360,7 +360,7 @@ export function TileExportPanel({
       )}
 
       {errorMsg && (
-        <div className="px-3 py-2 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-md">
+        <div className="px-3 py-2 text-xs text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded-md">
           {errorMsg}
         </div>
       )}

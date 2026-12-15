@@ -112,8 +112,18 @@ const COUNTY_PARCEL_REGISTRY: Record<string, CountyParcelRegistryEntry[]> = {
   ],
 };
 
-// Curated authoritative public statewide ArcGIS REST parcel endpoints (fallback when local county GIS is unavailable)
-const STATE_PARCEL_REGISTRY: Record<string, Array<{ title: string; url: string }>> = {
+interface StateParcelRegistryEntry {
+  title: string;
+  url: string;
+  /** Optional companion ArcGIS attribute table (e.g. MapWV ParcelSummary) joined by key field */
+  joinTableUrl?: string;
+  joinField?: string;
+  /** Prefer this official statewide county-assessor system directly over generic ArcGIS Online county discovery */
+  preferOverAutoCountyDiscovery?: boolean;
+}
+
+// Curated authoritative public statewide ArcGIS REST parcel endpoints (fallback when local county GIS is unavailable, or primary when marked authoritative statewide)
+const STATE_PARCEL_REGISTRY: Record<string, StateParcelRegistryEntry[]> = {
   CO: [
     {
       title: 'Colorado Public Parcels (Statewide)',
@@ -160,6 +170,16 @@ const STATE_PARCEL_REGISTRY: Record<string, Array<{ title: string; url: string }
     {
       title: 'Wisconsin Statewide Parcels (WLIP / SCO)',
       url: 'https://services3.arcgis.com/n6uYoouQZW75n5WI/arcgis/rest/services/Wisconsin_Statewide_Parcels_DB/FeatureServer/0',
+    },
+  ],
+  WV: [
+    {
+      title: 'West Virginia MapWV Property Viewer (WVGISTC / WV Tax Dept)',
+      url: 'https://services.wvgis.wvu.edu/arcgis/rest/services/Planning_Cadastre/WV_Parcels/MapServer/0',
+      joinTableUrl:
+        'https://services.wvgis.wvu.edu/arcgis/rest/services/Planning_Cadastre/WV_Parcels/MapServer/11',
+      joinField: 'CleanParcelID',
+      preferOverAutoCountyDiscovery: true,
     },
   ],
 };
@@ -317,6 +337,39 @@ async function fetchJsonSafe(
       return JSON.parse(text);
     }
     throw new Error('Too many redirects');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJsonSafePost(
+  url: string,
+  formParams: URLSearchParams,
+  timeoutMs = 10000
+): Promise<unknown> {
+  await assertSafePublicGisUrl(url);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      redirect: 'manual',
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: formParams.toString(),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith('<')) {
+      throw new Error('Non-JSON response from GIS server');
+    }
+    return JSON.parse(text);
   } finally {
     clearTimeout(timer);
   }
@@ -742,18 +795,26 @@ function buildCompositeAddress(attrs: Record<string, unknown>): string {
   }
 
   const direct = pickStringAttr(attrs, [
-    /^(SITE_?ADDR|SITEADDR|SITUS_?ADDR|SITUSADDR|PHY_?ADDR|PROP_?ADDR|PROPADR|PROPERTY_?ADDR|PROPERTY_?L|FULL_?ADDR|ST_?ADDR|STREET_?ADDR|LOC_?ADDR|ADDRESS|ADDR1|SITEADRESS|LOCATION)$/i,
+    /^(SITE_?ADDR|SITEADDR|SITUS_?ADDR|SITUSADDR|PHY_?ADDR|FULL_?PHYSICAL_?ADDRESS|SAMS_?ADDRESS|PROP_?ADDR|PROPADR|PROPERTY_?ADDR|PROPERTY_?L|FULL_?ADDR|ST_?ADDR|STREET_?ADDR|LOC_?ADDR|ADDRESS|ADDR1|SITEADRESS|LOCATION)$/i,
     /SITE.*ADDR|SITUS.*ADDR|PHY.*ADDR|PROP.*ADD?R/i,
   ]);
   if (direct) {
-    return direct.replace(/\s*,\s*/g, ', ').replace(/\s{2,}/g, ' ').trim();
+    const cleaned = direct.replace(/\s*,\s*/g, ', ').replace(/\s{2,}/g, ' ').trim();
+    const sCity = pickStringAttr(attrs, [/^(PHYSICAL_?CITY|SAMS_?CITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY)$/i]);
+    const sState = pickStringAttr(attrs, [/^(SAMS_?STATE|PHYSICAL_?STATE|SITE_?STATE)$/i]);
+    const sZip = pickStringAttr(attrs, [/^(PHYSICAL_?ZIP|SAMS_?ZIP|SITE_?ZIP)$/i]);
+    if (sCity && !cleaned.toLowerCase().includes(sCity.toLowerCase())) {
+      const tail = [sCity, [sState, sZip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+      return tail ? `${cleaned}, ${tail}` : cleaned;
+    }
+    return cleaned;
   }
 
-  const num = pickStringAttr(attrs, [/^(STR_?NUM|STRNUM|ST_?NUM|HOUSE_?NUM|ADD_?NUM|ADDR_?NUM|HNO|LOC_?NUM)$/i]);
-  const prx = pickStringAttr(attrs, [/^(STR_?PRX|STRPRX|PRE_?DIR|ST_?PRE|DIR)$/i]);
-  const street = pickStringAttr(attrs, [/^(STREET|STR_?NAME|ST_?NAME|ROAD_?NAME|RD_?NAME)$/i]);
-  const suf = pickStringAttr(attrs, [/^(STR_?SUF|STRSUF|ST_?TYPE|ST_?SUF|SUFFIX)$/i]);
-  const city = pickStringAttr(attrs, [/^(STR_?CITY|STRCITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY|CITY|MUNI)$/i]);
+  const num = pickStringAttr(attrs, [/^(STR_?NUM|STRNUM|ST_?NUM|HOUSE_?NUM|ADD_?NUM|ADDR_?NUM|HNO|LOC_?NUM|PHYSICAL_?NUMBER)$/i]);
+  const prx = pickStringAttr(attrs, [/^(STR_?PRX|STRPRX|PRE_?DIR|ST_?PRE|DIR|PHYSICAL_?DIRECTION)$/i]);
+  const street = pickStringAttr(attrs, [/^(STREET|STR_?NAME|ST_?NAME|ROAD_?NAME|RD_?NAME|PHYSICAL_?STREET)$/i]);
+  const suf = pickStringAttr(attrs, [/^(STR_?SUF|STRSUF|ST_?TYPE|ST_?SUF|SUFFIX|PHYSICAL_?SUFFIX)$/i]);
+  const city = pickStringAttr(attrs, [/^(STR_?CITY|STRCITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY|PHYSICAL_?CITY|SAMS_?CITY|CITY|MUNI)$/i]);
 
   const streetPart = [num, prx, street, suf].filter(Boolean).join(' ').trim();
   if (streetPart && city) return `${streetPart}, ${city}`;
@@ -762,12 +823,12 @@ function buildCompositeAddress(attrs: Record<string, unknown>): string {
 
 function buildMailingAddress(attrs: Record<string, unknown>): string {
   const direct = pickStringAttr(attrs, [
-    /^(MAIL_?ADDR|MAILADD|MAILING_?ADDR|PSTLADRESS|PSTL_?ADDR|OWN_?ADDR|OWNER_?ADDR|MADDR|MAIL_?ADD1|ADDR_?MAIL)$/i,
+    /^(MAIL_?ADDR|MAILADD|MAILING_?ADDR|PSTLADRESS|PSTL_?ADDR|OWN_?ADDR|OWNER_?ADDR|FULL_?OWNER_?ADDRESS|MADDR|MAIL_?ADD1|ADDR_?MAIL)$/i,
     /MAIL.*ADDR|PSTL.*ADDR|OWNER.*ADDR/i,
   ]);
-  const mCity = pickStringAttr(attrs, [/^(MCITY|MAIL_?CITY|OWN_?CITY|PSTL_?CITY)$/i]);
-  const mState = pickStringAttr(attrs, [/^(MSTATE|MAIL_?STATE|OWN_?STATE|PSTL_?STATE)$/i]);
-  const mZip = pickStringAttr(attrs, [/^(MZIP|MAIL_?ZIP|OWN_?ZIP|PSTL_?ZIP)$/i]);
+  const mCity = pickStringAttr(attrs, [/^(MCITY|MAIL_?CITY|OWN_?CITY|OWNER_?CITY|PSTL_?CITY)$/i]);
+  const mState = pickStringAttr(attrs, [/^(MSTATE|MAIL_?STATE|OWN_?STATE|OWNER_?STATE_?CODE|PSTL_?STATE)$/i]);
+  const mZip = pickStringAttr(attrs, [/^(MZIP|MAIL_?ZIP|OWN_?ZIP|OWNER_?ZIP_?CODE|PSTL_?ZIP)$/i]);
 
   if (direct) {
     if (mCity && !direct.toLowerCase().includes(mCity.toLowerCase())) {
@@ -778,10 +839,10 @@ function buildMailingAddress(attrs: Record<string, unknown>): string {
   }
 
   // Support multi-line owner mailing addresses (e.g. WebGIS ADDRESS1/ADDRESS_1, ADDRESS2/ADDRESS_2, ADDRESS3/ADDRESS_3, ZIPCODE1/ZIP_CODE_5)
-  const a1 = pickStringAttr(attrs, [/^ADDRESS_?1$/i]);
-  const a2 = pickStringAttr(attrs, [/^ADDRESS_?2$/i]);
-  const a3 = pickStringAttr(attrs, [/^ADDRESS_?3$/i]);
-  const z1 = pickStringAttr(attrs, [/^(ZIP_?CODE_?[15]|MAIL_?ZIP1)$/i]);
+  const a1 = pickStringAttr(attrs, [/^(ADDRESS_?1|OWNER_?ADDRESS1)$/i]);
+  const a2 = pickStringAttr(attrs, [/^(ADDRESS_?2|OWNER_?ADDRESS2)$/i]);
+  const a3 = pickStringAttr(attrs, [/^(ADDRESS_?3|OWNER_?ADDRESS3)$/i]);
+  const z1 = pickStringAttr(attrs, [/^(ZIP_?CODE_?[15]|MAIL_?ZIP1|OWNER_?ZIP_?CODE)$/i]);
   const lines = [a1, a2, a3].filter(Boolean);
   if (lines.length > 0) {
     const joined = lines.join(', ');
@@ -792,12 +853,12 @@ function buildMailingAddress(attrs: Record<string, unknown>): string {
 
 function buildOwnerName(attrs: Record<string, unknown>): string {
   const o1 = pickStringAttr(attrs, [
-    /^(OWNNAME|OWN_?NAME|OWNER_?NAME|OWNER_?FULL|OWNER1|OWNERNME1|OWNER_?1|OWN1|OWNER|TAXPAYER|TAXPAYER_?NAME|NAME_?1|GRANTEE|DEED_?HOLDER|PROP_?OWNER)$/i,
+    /^(FULL_?OWNER_?NAME|OWNNAME|OWN_?NAME|OWNER_?NAME|OWNER_?FULL|OWNER1|OWNERNME1|OWNER_?1|OWN1|OWNER|TAXPAYER|TAXPAYER_?NAME|NAME_?1|GRANTEE|DEED_?HOLDER|PROP_?OWNER)$/i,
     /OWNER.*NAME|OWN.*NAME|TAXPAYER/i,
     /^NAME$/i,
   ]);
   const o2 = pickStringAttr(attrs, [/^(OWNNAME2|OWNER2|OWNERNME2|OWNER_?2|OWN2|CO_?OWNER|NAME_?2)$/i]);
-  if (o1 && o2 && o2.toLowerCase() !== o1.toLowerCase()) {
+  if (o1 && o2 && !o1.toLowerCase().includes(o2.toLowerCase())) {
     return `${o1} & ${o2}`;
   }
   return o1;
@@ -837,6 +898,7 @@ function normalizeParcelFeature(
 
   const parcelId =
     pickStringAttr(rawProps, [
+      /^GISPID$/i,
       /^(PARCEL_?ID|PARCELID|PARCEL_?NO|PARCELNO|PARNO|TAX_?PARCEL_?ID|TAXPARCELID|APN|PIN|PIN_?NO|MAP_?NUMBER|MAPNUMBER|GISLINK|TAX_?MAP_?|REMAP|ACCT_?ID|ACCTID|ACCOUNT_?NO|ACCOUNTNO|PARCEL_?NUM|PARCELNUM|MAP_?PAR_?ID|GIS_?PIN|TMK|PID|GPIN|VGIN_?QPID|SBL|PRINT_?KEY|ALT_?PARNO)$/i,
       /PARCEL.*(ID|NO|NUM)|APN|TAX.*ID|ACCT/i,
       /^(OBJECTID|FID|OID|GID)$/i,
@@ -864,28 +926,29 @@ function normalizeParcelFeature(
   const mailingAddress = buildMailingAddress(rawProps);
 
   const landValue = pickNumberAttr(rawProps, [
-    /^(LAND_?VAL|LAND_?VALUE|LANDVAL|LND_?VAL|LNDVALUE|LANDVALUE|LAND_?MKT)$/i,
-    /LAND.*VAL/i,
+    /^(LAND_?VAL|LAND_?VALUE|LANDVAL|LND_?VAL|LNDVALUE|LANDVALUE|LAND_?MKT|LAND_?APPRAISAL)$/i,
+    /LAND.*(VAL|APPRAISAL)/i,
   ]);
   const improvementValue = pickNumberAttr(rawProps, [
-    /^(IMPROV_?VAL|IMPROVVAL|IMP_?VAL|IMP_?VALUE|BLDG_?VAL|BUILDING_?VAL|BUILDING_?V|IMPVALUE|IMPRV_?VAL)$/i,
-    /(IMPROV|BLDG|STRUCT|IMP).*VAL/i,
+    /^(IMPROV_?VAL|IMPROVVAL|IMP_?VAL|IMP_?VALUE|BLDG_?VAL|BUILDING_?VAL|BUILDING_?V|IMPVALUE|IMPRV_?VAL|BUILDING_?APPRAISAL)$/i,
+    /(IMPROV|BLDG|BUILDING|STRUCT|IMP).*(VAL|APPRAISAL)/i,
   ]);
   let assessedValue = pickNumberAttr(rawProps, [
-    /^(PARVAL|TOTAL_?VAL|TOT_?VAL|ASSESSED_?VAL|ASSESSED_?V|ASSESS_?VAL|MARKET_?VAL|MKT_?VAL|JUST_?VAL|APPRAISED_?VAL|FULL_?VAL|CNTASSDVAL|ESTFMKVALUE|TOTALVALUE|T_?VALUE)$/i,
-    /(TOTAL|ASSESS|MARKET|APPRAIS|PAR).*VAL/i,
+    /^(PARVAL|TOTAL_?VAL|TOT_?VAL|ASSESSED_?VAL|ASSESSED_?V|ASSESS_?VAL|MARKET_?VAL|MKT_?VAL|JUST_?VAL|APPRAISED_?VAL|FULL_?VAL|CNTASSDVAL|ESTFMKVALUE|TOTALVALUE|T_?VALUE|TOTAL_?APPRAISAL)$/i,
+    /(TOTAL|ASSESS|MARKET|APPRAIS|PAR).*(VAL|APPRAISAL)/i,
   ]);
   if (assessedValue === null && (landValue !== null || improvementValue !== null)) {
     assessedValue = (landValue ?? 0) + (improvementValue ?? 0);
   }
 
   const landUse = pickStringAttr(rawProps, [
-    /^(LAND_?USE|LANDUSE|USE_?DESC|USEDESC|PROP_?CLASS|PROPCLASS|CLASS_?DESC|CLASSDESC|TAX_?CLASS\d?|ZONING|ZONE_?DESC|RESITYP|LUC_?DESC|DOR_?UC|PRESENT_?USE|USE_?CODE)$/i,
-    /LAND_?USE|USE_?DESC|ZONING|PROP_?CLASS/i,
+    /^(LAND_?USE|LANDUSE|USE_?DESC|USEDESC|PROPERTY_?CLASS_?DESCRIPTION|OCCUPANCY_?DESCRIPTION|CLASS_?DESC|CLASSDESC|ZONE_?DESC|LUC_?DESC|PRESENT_?USE)$/i,
+    /^(PROP_?CLASS|PROPCLASS|TAX_?CLASS\d?|ZONING|RESITYP|DOR_?UC|USE_?CODE)$/i,
+    /LAND_?USE|USE_?DESC|ZONING|PROP.*CLASS/i,
   ]);
 
   let legalDescription = pickStringAttr(rawProps, [
-    /^(LEGAL_?DESC|LEGALDESC|LEGAL|LEGAL1|LEG_?DESC|BRIEF_?LEGAL|DEED_?DESC)$/i,
+    /^(FULL_?LEGAL_?DESCRIPTION|LEGAL_?DESC|LEGALDESC|LEGAL|LEGAL1|LEG_?DESC|BRIEF_?LEGAL|DEED_?DESC)$/i,
     /LEGAL/i,
   ]);
   if (!legalDescription) {
@@ -906,8 +969,11 @@ function normalizeParcelFeature(
     /SUBDIV|SUB_?NAME/i,
   ]);
 
+  const rawCountyNamed = pickStringAttr(rawProps, [/^(COUNTY_?NAME|CNTY_?NAME|CONAME)$/i]);
+  const rawCountyGeneric = pickStringAttr(rawProps, [/^(COUNTY|LOCALITY|JURIS)$/i]);
   const county =
-    pickStringAttr(rawProps, [/^(COUNTY|CNTY_?NAME|COUNTY_?NAME|CONAME|LOCALITY|JURIS)$/i]) ||
+    rawCountyNamed ||
+    (rawCountyGeneric && !/^\d+$/.test(rawCountyGeneric) ? rawCountyGeneric : '') ||
     jurisdiction?.countyName ||
     '';
   const state =
@@ -1016,6 +1082,107 @@ async function queryWfsParcelLayer(
   };
 }
 
+// --- Batch-Join Companion ArcGIS Attribute Table (e.g. MapWV ParcelSummary Table 11) ---
+
+function isNonEmptyAttrValue(v: unknown): boolean {
+  if (v === null || v === undefined) return false;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    return trimmed.length > 0 && trimmed.toLowerCase() !== 'null';
+  }
+  return true;
+}
+
+async function fetchRelatedTableRecords(
+  tableUrl: string,
+  joinField: string,
+  rawRows: Array<Record<string, unknown>>
+): Promise<Map<string, Record<string, unknown>>> {
+  const resultMap = new Map<string, Record<string, unknown>>();
+  const cleanTableUrl = stripServiceTrailingSlash(tableUrl);
+
+  // Validate joinField is a safe SQL identifier
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(joinField)) {
+    return resultMap;
+  }
+
+  const uniqueKeys = Array.from(
+    new Set(
+      rawRows
+        .map((r) => r[joinField])
+        .filter((v): v is string | number => v !== null && v !== undefined && String(v).trim().length > 0)
+        .map((v) => String(v).trim())
+    )
+  );
+  if (uniqueKeys.length === 0) return resultMap;
+
+  const CHUNK_SIZE = 150;
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueKeys.length; i += CHUNK_SIZE) {
+    chunks.push(uniqueKeys.slice(i, i + CHUNK_SIZE));
+  }
+
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const quoted = chunk.map((k) => `'${k.replace(/'/g, "''")}'`).join(',');
+        const params = new URLSearchParams({
+          where: `${joinField} IN (${quoted})`,
+          outFields: '*',
+          returnGeometry: 'false',
+          f: 'json',
+        });
+        const data = (await fetchJsonSafePost(`${cleanTableUrl}/query`, params, 10000)) as {
+          features?: Array<{ attributes?: Record<string, unknown> }>;
+          error?: unknown;
+        };
+        if (data?.error || !Array.isArray(data?.features)) return;
+
+        for (const feat of data.features) {
+          const attrs = feat?.attributes;
+          if (!attrs) continue;
+          const key = attrs[joinField];
+          if (key === null || key === undefined) continue;
+          const keyStr = String(key).trim();
+          if (!keyStr) continue;
+
+          const existing = resultMap.get(keyStr);
+          if (!existing) {
+            resultMap.set(keyStr, attrs);
+          } else {
+            // For multi-card parcels, prefer the record with a positive TotalAppraisal
+            const existingAppraisal = Number(existing.TotalAppraisal ?? 0);
+            const nextAppraisal = Number(attrs.TotalAppraisal ?? 0);
+            if (nextAppraisal > existingAppraisal) {
+              resultMap.set(keyStr, attrs);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: parcel geometry + Layer 0 attributes still succeed
+      }
+    })
+  );
+
+  return resultMap;
+}
+
+function mergeParcelAttributes(
+  baseAttrs: Record<string, unknown>,
+  joinedAttrs?: Record<string, unknown>
+): Record<string, unknown> {
+  if (!joinedAttrs) return baseAttrs;
+  const merged: Record<string, unknown> = { ...baseAttrs };
+  for (const [k, v] of Object.entries(joinedAttrs)) {
+    if (isNonEmptyAttrValue(v)) {
+      merged[k] = v;
+    } else if (!(k in merged)) {
+      merged[k] = v;
+    }
+  }
+  return merged;
+}
+
 // --- Query an ArcGIS FeatureServer/MapServer Layer for Parcels in BBOX ---
 
 async function queryArcGisParcelLayer(
@@ -1024,7 +1191,8 @@ async function queryArcGisParcelLayer(
   jurisdiction: JurisdictionInfo | null,
   sourceName: string,
   sourceScope: ParcelSourceScope,
-  maxRecords = 350
+  maxRecords = 350,
+  joinOptions?: { tableUrl: string; joinField: string }
 ): Promise<{ features: ParcelFeature[]; exceededTransferLimit: boolean }> {
   const cleanLayer = stripServiceTrailingSlash(layerUrl);
   const geomStr = `${bbox.west.toFixed(6)},${bbox.south.toFixed(6)},${bbox.east.toFixed(6)},${bbox.north.toFixed(6)}`;
@@ -1057,26 +1225,46 @@ async function queryArcGisParcelLayer(
     };
 
     if (data && !data.error && Array.isArray(data.features)) {
-      const out: ParcelFeature[] = [];
-      data.features.forEach((f, idx) => {
+      const validRaw: Array<{ geom: ParcelFeature['geometry']; props: Record<string, unknown> }> = [];
+      for (const f of data.features) {
         const g = f.geometry;
         if (!g || (g.type !== 'Polygon' && g.type !== 'MultiPolygon') || !Array.isArray(g.coordinates)) {
-          return;
+          continue;
         }
-        out.push(
-          normalizeParcelFeature(
-            {
-              type: g.type,
-              coordinates: g.coordinates as number[][][] | number[][][][],
-            },
-            f.properties || {},
-            idx,
-            jurisdiction,
-            sourceName,
-            sourceScope
-          )
+        validRaw.push({
+          geom: {
+            type: g.type,
+            coordinates: g.coordinates as number[][][] | number[][][][],
+          },
+          props: f.properties || {},
+        });
+      }
+
+      const joinedMap =
+        joinOptions && validRaw.length > 0
+          ? await fetchRelatedTableRecords(
+              joinOptions.tableUrl,
+              joinOptions.joinField,
+              validRaw.map((item) => item.props)
+            )
+          : null;
+
+      const out: ParcelFeature[] = validRaw.map((item, idx) => {
+        const keyVal = joinOptions ? item.props[joinOptions.joinField] : undefined;
+        const joined =
+          joinedMap && keyVal !== null && keyVal !== undefined
+            ? joinedMap.get(String(keyVal).trim())
+            : undefined;
+        return normalizeParcelFeature(
+          item.geom,
+          mergeParcelAttributes(item.props, joined),
+          idx,
+          jurisdiction,
+          sourceName,
+          sourceScope
         );
       });
+
       return {
         features: out,
         exceededTransferLimit: Boolean(
@@ -1107,21 +1295,37 @@ async function queryArcGisParcelLayer(
     return { features: [], exceededTransferLimit: false };
   }
 
-  const out: ParcelFeature[] = [];
-  esriData.features.forEach((f, idx) => {
+  const validRaw: Array<{ geom: ParcelFeature['geometry']; props: Record<string, unknown> }> = [];
+  for (const f of esriData.features) {
     const rings = f.geometry?.rings;
-    if (!Array.isArray(rings) || rings.length === 0) return;
+    if (!Array.isArray(rings) || rings.length === 0) continue;
     const geom = esriRingsToGeoJsonGeometry(rings);
-    if (!geom) return;
-    out.push(
-      normalizeParcelFeature(
-        geom,
-        f.attributes || {},
-        idx,
-        jurisdiction,
-        sourceName,
-        sourceScope
-      )
+    if (!geom) continue;
+    validRaw.push({ geom, props: f.attributes || {} });
+  }
+
+  const joinedMap =
+    joinOptions && validRaw.length > 0
+      ? await fetchRelatedTableRecords(
+          joinOptions.tableUrl,
+          joinOptions.joinField,
+          validRaw.map((item) => item.props)
+        )
+      : null;
+
+  const out: ParcelFeature[] = validRaw.map((item, idx) => {
+    const keyVal = joinOptions ? item.props[joinOptions.joinField] : undefined;
+    const joined =
+      joinedMap && keyVal !== null && keyVal !== undefined
+        ? joinedMap.get(String(keyVal).trim())
+        : undefined;
+    return normalizeParcelFeature(
+      item.geom,
+      mergeParcelAttributes(item.props, joined),
+      idx,
+      jurisdiction,
+      sourceName,
+      sourceScope
     );
   });
 
@@ -1215,6 +1419,48 @@ export async function queryParcelsForBounds(req: ParcelQueryRequest): Promise<Pa
               stateCode: jurisdiction.stateCode,
               stateName: jurisdiction.stateName,
               sourceScope: 'county',
+              sourceName: entry.title,
+              serviceUrl: entry.url,
+              fallbackUsed: false,
+              featureCount: queried.features.length,
+              exceededTransferLimit: queried.exceededTransferLimit,
+            },
+          };
+        }
+      } catch {
+        countyFailureReason = `${entry.title} did not respond; attempting fallback GIS.`;
+      }
+    }
+
+    // 2b. Check if this state has an authoritative statewide county-assessor parcel portal (e.g. West Virginia MapWV)
+    const authoritativeStateEntries = (STATE_PARCEL_REGISTRY[jurisdiction.stateCode] || []).filter(
+      (entry) => entry.preferOverAutoCountyDiscovery
+    );
+    for (const entry of authoritativeStateEntries) {
+      try {
+        const joinOptions =
+          entry.joinTableUrl && entry.joinField
+            ? { tableUrl: entry.joinTableUrl, joinField: entry.joinField }
+            : undefined;
+        const queried = await queryArcGisParcelLayer(
+          entry.url,
+          bbox,
+          jurisdiction,
+          entry.title,
+          'state',
+          350,
+          joinOptions
+        );
+        if (queried.features.length > 0) {
+          return {
+            geojson: { type: 'FeatureCollection', features: queried.features },
+            meta: {
+              jurisdiction: jurisdictionLabel,
+              countyName: jurisdiction.countyName,
+              countyFips: jurisdiction.countyFips,
+              stateCode: jurisdiction.stateCode,
+              stateName: jurisdiction.stateName,
+              sourceScope: 'state',
               sourceName: entry.title,
               serviceUrl: entry.url,
               fallbackUsed: false,
@@ -1337,12 +1583,18 @@ export async function queryParcelsForBounds(req: ParcelQueryRequest): Promise<Pa
       try {
         const resolved = await resolveParcelLayerUrl(entry.url);
         const targetUrl = resolved?.url || entry.url;
+        const joinOptions =
+          entry.joinTableUrl && entry.joinField
+            ? { tableUrl: entry.joinTableUrl, joinField: entry.joinField }
+            : undefined;
         const queried = await queryArcGisParcelLayer(
           targetUrl,
           bbox,
           jurisdiction,
           entry.title,
-          'state'
+          'state',
+          350,
+          joinOptions
         );
         if (queried.features.length > 0) {
           return {

@@ -176,13 +176,13 @@ export function ParcelsPanel({
   };
 
   return (
-    <div className="divide-y divide-slate-200">
+    <div className="divide-y divide-slate-200 dark:divide-slate-800">
       {/* Section 1: Layer Toggle & Visual Controls */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Landmark className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">Land Parcel Layer</h2>
+            <Landmark className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Land Parcel Layer</h2>
           </div>
           <button
             type="button"
@@ -191,8 +191,8 @@ export function ParcelsPanel({
             onClick={() => onChangeConfig({ enabled: !config.enabled })}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors cursor-pointer ${
               config.enabled
-                ? 'bg-blue-700 text-white border-blue-700 hover:bg-blue-800'
-                : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                ? 'bg-blue-700 text-white border-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:border-blue-600 dark:hover:bg-blue-500'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
             }`}
           >
             {config.enabled ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -200,27 +200,27 @@ export function ParcelsPanel({
           </button>
         </div>
 
-        <p className="text-[11px] text-slate-500 leading-relaxed">
+        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
           Automatically queries the local County/Locality Tax GIS for the current map view and falls back to State GIS data when county services are unavailable.
         </p>
 
         {config.enabled && (
           <div className="pt-1 space-y-2.5">
             <div className="flex items-center justify-between gap-3">
-              <label className="text-xs text-slate-600">Boundary Color</label>
+              <label className="text-xs text-slate-600 dark:text-slate-400">Boundary Color</label>
               <div className="flex items-center gap-2">
                 <input
                   type="color"
                   value={config.color}
                   onChange={(e) => onChangeConfig({ color: e.target.value })}
-                  className="w-7 h-6 border border-slate-300 rounded cursor-pointer"
+                  className="w-7 h-6 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded cursor-pointer"
                 />
                 <button
                   type="button"
                   onClick={onRefresh}
                   disabled={isLoading || mapZoom < 14}
                   title="Reload parcels for current map view"
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded cursor-pointer"
                 >
                   <RefreshCw className={`w-3 h-3 ${isLoading ? 'animate-spin' : ''}`} />
                   Refresh
@@ -229,7 +229,7 @@ export function ParcelsPanel({
             </div>
 
             <div className="flex items-center gap-2">
-              <span className="text-xs text-slate-600 w-16">Opacity</span>
+              <span className="text-xs text-slate-600 dark:text-slate-400 w-16">Opacity</span>
               <input
                 type="range"
                 min={0.2}
@@ -237,19 +237,19 @@ export function ParcelsPanel({
                 step={0.05}
                 value={config.opacity}
                 onChange={(e) => onChangeConfig({ opacity: Number(e.target.value) })}
-                className="flex-1 accent-blue-700"
+                className="flex-1 accent-blue-700 dark:accent-blue-500"
               />
-              <span className="text-xs font-mono tabular-nums text-slate-600 w-9 text-right">
+              <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 w-9 text-right">
                 {Math.round(config.opacity * 100)}%
               </span>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={config.showLabels}
                 onChange={(e) => onChangeConfig({ showLabels: e.target.checked })}
-                className="accent-blue-700 cursor-pointer"
+                className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
               />
               <span>Show Owner / Parcel ID labels (zoom 16+)</span>
             </label>
@@ -261,13 +261,13 @@ export function ParcelsPanel({
       <section className="p-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Building2 className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">Tax / GIS Source</h2>
+            <Building2 className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Tax / GIS Source</h2>
           </div>
           <button
             type="button"
             onClick={() => setShowSourceOptions((v) => !v)}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 cursor-pointer"
           >
             <Settings2 className="w-3 h-3" />
             {showSourceOptions ? 'Hide Options' : 'Source Options'}
@@ -275,18 +275,18 @@ export function ParcelsPanel({
         </div>
 
         {meta ? (
-          <div className="p-2.5 bg-slate-50/80 border border-slate-200 rounded-md space-y-1.5">
+          <div className="p-2.5 bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-900 truncate">
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                 {meta.jurisdiction}
               </span>
               <span
                 className={`px-1.5 py-0.5 text-[10px] font-semibold rounded shrink-0 ${
                   meta.sourceScope === 'county'
-                    ? 'bg-emerald-100 text-emerald-800'
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
                     : meta.sourceScope === 'state'
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-blue-100 text-blue-800'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                    : 'bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300'
                 }`}
               >
                 {meta.sourceScope === 'county'
@@ -296,21 +296,21 @@ export function ParcelsPanel({
                   : 'Custom GIS'}
               </span>
             </div>
-            <div className="text-[11px] text-slate-600 truncate" title={meta.sourceName}>
+            <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate" title={meta.sourceName}>
               {meta.sourceName}
             </div>
             {meta.fallbackUsed && meta.fallbackReason && (
-              <div className="text-[11px] text-amber-700 leading-snug">
+              <div className="text-[11px] text-amber-700 dark:text-amber-300 leading-snug">
                 {meta.fallbackReason}
               </div>
             )}
-            <div className="text-[11px] font-mono tabular-nums text-slate-500">
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {parcels.length.toLocaleString()} parcels in view
               {meta.exceededTransferLimit ? ' (limit reached — zoom in closer)' : ''}
             </div>
           </div>
         ) : (
-          <div className="text-[11px] text-slate-500">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">
             {config.enabled
               ? mapZoom < 14
                 ? 'Zoom to level 14 or closer to query local Tax/GIS parcels.'
@@ -322,14 +322,14 @@ export function ParcelsPanel({
         )}
 
         {showSourceOptions && (
-          <div className="p-2.5 bg-white border border-slate-200 rounded-md space-y-2">
-            <label className="block text-[11px] font-medium text-slate-700">
+          <div className="p-2.5 bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
+            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
               Lookup Strategy
             </label>
             <select
               value={config.sourcePreference}
               onChange={(e) => handleSourcePrefChange(e.target.value as ParcelSourcePreference)}
-              className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              className="w-full px-2 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
             >
               <option value="auto">Auto: County / Locality GIS → State Fallback</option>
               <option value="state">Statewide GIS Only</option>
@@ -338,7 +338,7 @@ export function ParcelsPanel({
 
             {config.sourcePreference === 'custom' && (
               <div className="space-y-1.5 pt-1">
-                <label className="block text-[11px] text-slate-600">
+                <label className="block text-[11px] text-slate-600 dark:text-slate-400">
                   HTTPS ArcGIS FeatureServer or MapServer Layer URL
                 </label>
                 <input
@@ -346,13 +346,13 @@ export function ParcelsPanel({
                   value={customUrlDraft}
                   onChange={(e) => setCustomUrlDraft(e.target.value)}
                   placeholder="https://.../rest/services/.../FeatureServer/0"
-                  className="w-full px-2 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                  className="w-full px-2 py-1.5 text-xs font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
                 />
                 <button
                   type="button"
                   onClick={handleApplyCustomUrl}
                   disabled={!customUrlDraft.trim()}
-                  className="w-full px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded cursor-pointer"
+                  className="w-full px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded cursor-pointer"
                 >
                   Query Custom Parcel Service
                 </button>
@@ -363,14 +363,14 @@ export function ParcelsPanel({
 
         {/* Zoom Prompt, Loading, or Error Status */}
         {config.enabled && mapZoom < 14 && (
-          <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-md space-y-2">
-            <p className="text-[11px] text-blue-900 leading-snug">
+          <div className="p-2.5 bg-blue-50/70 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-md space-y-2">
+            <p className="text-[11px] text-blue-900 dark:text-blue-200 leading-snug">
               Zoom in closer (currently z{mapZoom}; requires z14+) to query individual parcel boundaries without overloading county GIS servers.
             </p>
             <button
               type="button"
               onClick={onZoomInForParcels}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded transition-colors cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded transition-colors cursor-pointer"
             >
               <ZoomIn className="w-3.5 h-3.5" />
               Zoom In to View Parcels (z15)
@@ -379,14 +379,14 @@ export function ParcelsPanel({
         )}
 
         {config.enabled && isLoading && (
-          <div className="flex items-center gap-2 px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-md text-xs text-slate-700">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700 shrink-0" />
+          <div className="flex items-center gap-2 px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md text-xs text-slate-700 dark:text-slate-200">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700 dark:text-blue-400 shrink-0" />
             <span>Querying county/state Tax GIS parcels…</span>
           </div>
         )}
 
         {config.enabled && errorMsg && !isLoading && (
-          <div className="flex items-start gap-2 px-2.5 py-2 bg-rose-50 border border-rose-200 rounded-md text-[11px] text-rose-800">
+          <div className="flex items-start gap-2 px-2.5 py-2 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded-md text-[11px] text-rose-800 dark:text-rose-200">
             <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span>{errorMsg}</span>
           </div>
@@ -396,12 +396,12 @@ export function ParcelsPanel({
       {/* Section 3: Selection Tools & Multi-Parcel Batch Export */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold text-slate-900">Select &amp; Export Parcels</h2>
+          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Select &amp; Export Parcels</h2>
           {selectedParcels.length > 0 && (
             <button
               type="button"
               onClick={onClearSelection}
-              className="text-[11px] font-medium text-slate-500 hover:text-rose-600 cursor-pointer"
+              className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
             >
               Clear ({selectedParcels.length})
             </button>
@@ -415,8 +415,8 @@ export function ParcelsPanel({
             onClick={onToggleMultiSelectMode}
             className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium rounded border transition-colors disabled:opacity-45 cursor-pointer ${
               multiSelectMode
-                ? 'bg-blue-700 text-white border-blue-700'
-                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                ? 'bg-blue-700 text-white border-blue-700 dark:bg-blue-600 dark:border-blue-600'
+                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
             }`}
           >
             <MousePointerClick className="w-3.5 h-3.5" />
@@ -429,8 +429,8 @@ export function ParcelsPanel({
             onClick={isBoxSelecting ? onCancelBoxSelect : onStartBoxSelect}
             className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium rounded border transition-colors disabled:opacity-45 cursor-pointer ${
               isBoxSelecting
-                ? 'bg-blue-700 text-white border-blue-700'
-                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                ? 'bg-blue-700 text-white border-blue-700 dark:bg-blue-600 dark:border-blue-600'
+                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
             }`}
           >
             <SquareDashed className="w-3.5 h-3.5" />
@@ -440,11 +440,11 @@ export function ParcelsPanel({
 
         {parcels.length > 0 && (
           <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="text-slate-500">Shift/Ctrl+Click parcels to multi-select</span>
+            <span className="text-slate-500 dark:text-slate-400">Shift/Ctrl+Click parcels to multi-select</span>
             <button
               type="button"
               onClick={onSelectAllLoaded}
-              className="font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+              className="font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap cursor-pointer"
             >
               Select All ({parcels.length})
             </button>
@@ -453,12 +453,12 @@ export function ParcelsPanel({
 
         {/* Batch Export Card when 1+ parcels are selected */}
         {selectedParcels.length > 0 && (
-          <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-md space-y-2">
+          <div className="p-2.5 bg-blue-50/70 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-md space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-blue-950">
+              <span className="text-xs font-semibold text-blue-950 dark:text-blue-100">
                 {selectedParcels.length} {selectedParcels.length === 1 ? 'Parcel' : 'Parcels'} Selected
               </span>
-              <span className="text-[11px] font-mono tabular-nums text-blue-800">
+              <span className="text-[11px] font-mono tabular-nums text-blue-800 dark:text-blue-300">
                 {formatAcres(selectedTotalAcres)} total
               </span>
             </div>
@@ -467,7 +467,7 @@ export function ParcelsPanel({
               <button
                 type="button"
                 onClick={() => onDownloadKml(selectedParcels, batchBaseName)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded transition-colors cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 KML
@@ -475,7 +475,7 @@ export function ParcelsPanel({
               <button
                 type="button"
                 onClick={() => onDownloadGeoJson(selectedParcels, batchBaseName)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded transition-colors cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 GeoJSON
@@ -483,7 +483,7 @@ export function ParcelsPanel({
               <button
                 type="button"
                 onClick={() => onDownloadDxf(selectedParcels, batchBaseName)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:border dark:border-slate-600 rounded transition-colors cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 DXF
@@ -493,7 +493,7 @@ export function ParcelsPanel({
             <button
               type="button"
               onClick={() => onSaveAsVectorLayer(selectedParcels, batchBaseName)}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-blue-900 bg-white border border-blue-200 hover:bg-blue-100/60 rounded transition-colors cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-blue-900 dark:text-blue-200 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800/80 hover:bg-blue-100/60 dark:hover:bg-blue-900/50 rounded transition-colors cursor-pointer"
             >
               <BookmarkPlus className="w-3.5 h-3.5" />
               Save Selected as Map Vector Layer
@@ -504,13 +504,13 @@ export function ParcelsPanel({
 
       {/* Section 4: Active / Inspected Single Parcel Detail Card */}
       {activeParcel && (
-        <section className="p-4 space-y-3 bg-amber-50/30">
+        <section className="p-4 space-y-3 bg-amber-50/30 dark:bg-amber-950/20">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-800">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">
                 Inspected Parcel
               </div>
-              <div className="text-xs font-semibold text-slate-900 break-words mt-0.5">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 break-words mt-0.5">
                 {activeParcel.properties.owner}
               </div>
             </div>
@@ -520,7 +520,7 @@ export function ParcelsPanel({
                 onClick={() => handleZoomToParcel(activeParcel)}
                 title="Zoom to parcel"
                 aria-label="Zoom to parcel"
-                className="p-1 text-slate-500 hover:text-slate-900 bg-white border border-slate-200 rounded cursor-pointer"
+                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
               >
                 <Crosshair className="w-3.5 h-3.5" />
               </button>
@@ -529,8 +529,8 @@ export function ParcelsPanel({
                 onClick={() => onToggleParcelSelection(activeParcel)}
                 className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border cursor-pointer ${
                   selectedParcelIds.has(activeParcel.properties.parcelUid)
-                    ? 'bg-blue-700 text-white border-blue-700'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    ? 'bg-blue-700 text-white border-blue-700 dark:bg-blue-600 dark:border-blue-600'
+                    : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
                 }`}
               >
                 {selectedParcelIds.has(activeParcel.properties.parcelUid) ? (
@@ -548,18 +548,18 @@ export function ParcelsPanel({
 
           {/* Primary 3 Fields: Parcel ID, Acreage, County/State */}
           <div className="grid grid-cols-2 gap-2">
-            <div className="p-2 bg-white border border-slate-200 rounded">
-              <div className="text-[10px] text-slate-500">Parcel ID / APN</div>
-              <div className="text-xs font-mono font-semibold text-slate-900 break-all mt-0.5">
+            <div className="p-2 bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400">Parcel ID / APN</div>
+              <div className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 break-all mt-0.5">
                 {activeParcel.properties.parcelId}
               </div>
             </div>
-            <div className="p-2 bg-white border border-slate-200 rounded">
-              <div className="text-[10px] text-slate-500">
+            <div className="p-2 bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded">
+              <div className="text-[10px] text-slate-500 dark:text-slate-400">
                 Acreage
                 {activeParcel.properties.acreageSource === 'calculated' ? ' (calc)' : ''}
               </div>
-              <div className="text-xs font-mono font-semibold text-slate-900 mt-0.5">
+              <div className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
                 {formatAcres(activeParcel.properties.acreage)}
               </div>
             </div>
@@ -569,64 +569,64 @@ export function ParcelsPanel({
           <dl className="space-y-1.5 text-[11px]">
             {activeParcel.properties.siteAddress && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Site Address</dt>
-                <dd className="text-slate-900 text-right font-medium break-words">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Site Address</dt>
+                <dd className="text-slate-900 dark:text-slate-100 text-right font-medium break-words">
                   {activeParcel.properties.siteAddress}
                 </dd>
               </div>
             )}
             {activeParcel.properties.mailingAddress && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Mailing</dt>
-                <dd className="text-slate-700 text-right break-words">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Mailing</dt>
+                <dd className="text-slate-700 dark:text-slate-300 text-right break-words">
                   {activeParcel.properties.mailingAddress}
                 </dd>
               </div>
             )}
             {formatCurrency(activeParcel.properties.assessedValue) && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Assessed / Market</dt>
-                <dd className="text-slate-900 font-mono tabular-nums font-medium">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Assessed / Market</dt>
+                <dd className="text-slate-900 dark:text-slate-100 font-mono tabular-nums font-medium">
                   {formatCurrency(activeParcel.properties.assessedValue)}
                 </dd>
               </div>
             )}
             {formatCurrency(activeParcel.properties.landValue) && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Land Value</dt>
-                <dd className="text-slate-700 font-mono tabular-nums">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Land Value</dt>
+                <dd className="text-slate-700 dark:text-slate-300 font-mono tabular-nums">
                   {formatCurrency(activeParcel.properties.landValue)}
                 </dd>
               </div>
             )}
             {formatCurrency(activeParcel.properties.improvementValue) && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Improvement Value</dt>
-                <dd className="text-slate-700 font-mono tabular-nums">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Improvement Value</dt>
+                <dd className="text-slate-700 dark:text-slate-300 font-mono tabular-nums">
                   {formatCurrency(activeParcel.properties.improvementValue)}
                 </dd>
               </div>
             )}
             {activeParcel.properties.landUse && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Land Use</dt>
-                <dd className="text-slate-700 text-right break-words">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Land Use</dt>
+                <dd className="text-slate-700 dark:text-slate-300 text-right break-words">
                   {activeParcel.properties.landUse}
                 </dd>
               </div>
             )}
             {activeParcel.properties.subdivision && (
               <div className="flex justify-between gap-2">
-                <dt className="text-slate-500 shrink-0">Subdivision</dt>
-                <dd className="text-slate-700 text-right break-words">
+                <dt className="text-slate-500 dark:text-slate-400 shrink-0">Subdivision</dt>
+                <dd className="text-slate-700 dark:text-slate-300 text-right break-words">
                   {activeParcel.properties.subdivision}
                 </dd>
               </div>
             )}
             {activeParcel.properties.legalDescription && (
               <div className="space-y-0.5 pt-0.5">
-                <dt className="text-slate-500">Legal Description</dt>
-                <dd className="text-slate-700 text-[11px] bg-white border border-slate-200 rounded p-1.5 break-words">
+                <dt className="text-slate-500 dark:text-slate-400">Legal Description</dt>
+                <dd className="text-slate-700 dark:text-slate-200 text-[11px] bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 rounded p-1.5 break-words">
                   {activeParcel.properties.legalDescription}
                 </dd>
               </div>
@@ -635,14 +635,14 @@ export function ParcelsPanel({
 
           {/* Direct Single-Parcel Download Bar */}
           <div className="space-y-1.5 pt-1">
-            <div className="text-[11px] font-medium text-slate-700">
+            <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
               Download This Parcel (All Attributes)
             </div>
             <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => onDownloadKml([activeParcel], makeSingleParcelSlug(activeParcel))}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 KML
@@ -650,7 +650,7 @@ export function ParcelsPanel({
               <button
                 type="button"
                 onClick={() => onDownloadGeoJson([activeParcel], makeSingleParcelSlug(activeParcel))}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 GeoJSON
@@ -658,7 +658,7 @@ export function ParcelsPanel({
               <button
                 type="button"
                 onClick={() => onDownloadDxf([activeParcel], makeSingleParcelSlug(activeParcel))}
-                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/80 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded cursor-pointer"
               >
                 <Download className="w-3 h-3" />
                 DXF
@@ -668,11 +668,11 @@ export function ParcelsPanel({
 
           {/* All Raw GIS Attributes Table */}
           {activeParcelRawEntries.length > 0 && (
-            <div className="pt-1 border-t border-slate-200/80">
+            <div className="pt-1 border-t border-slate-200/80 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setShowAllAttrs((v) => !v)}
-                className="flex items-center gap-1 text-[11px] font-medium text-slate-700 hover:text-slate-900 cursor-pointer"
+                className="flex items-center gap-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
               >
                 {showAllAttrs ? (
                   <ChevronDown className="w-3.5 h-3.5" />
@@ -683,13 +683,13 @@ export function ParcelsPanel({
               </button>
 
               {showAllAttrs && (
-                <div className="mt-2 max-h-56 overflow-y-auto bg-white border border-slate-200 rounded divide-y divide-slate-100">
+                <div className="mt-2 max-h-56 overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded divide-y divide-slate-100 dark:divide-slate-800">
                   {activeParcelRawEntries.map(([key, val]) => (
                     <div key={key} className="px-2 py-1 flex items-start justify-between gap-2 text-[11px]">
-                      <span className="font-mono text-slate-500 break-all shrink-0 max-w-[46%]">
+                      <span className="font-mono text-slate-500 dark:text-slate-400 break-all shrink-0 max-w-[46%]">
                         {key}
                       </span>
-                      <span className="text-slate-800 text-right break-all">{String(val)}</span>
+                      <span className="text-slate-800 dark:text-slate-200 text-right break-all">{String(val)}</span>
                     </div>
                   ))}
                 </div>
@@ -702,27 +702,27 @@ export function ParcelsPanel({
       {/* Section 5: Searchable Loaded Parcels List */}
       <section className="p-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold text-slate-900">
+          <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
             Parcels in View ({parcels.length})
           </h2>
         </div>
 
         {parcels.length > 0 && (
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               placeholder="Filter by owner, Parcel ID, or address…"
-              className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600"
+              className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600"
             />
           </div>
         )}
 
         {parcels.length === 0 ? (
-          <div className="px-3 py-4 border border-dashed border-slate-200 rounded-md text-center">
-            <p className="text-xs text-slate-500">
+          <div className="px-3 py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-md text-center">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               {config.enabled
                 ? mapZoom < 14
                   ? 'Zoom in to z14+ to inspect tracts in this area.'
@@ -731,7 +731,7 @@ export function ParcelsPanel({
             </p>
           </div>
         ) : filteredParcels.length === 0 ? (
-          <div className="px-3 py-3 text-center text-xs text-slate-500">
+          <div className="px-3 py-3 text-center text-xs text-slate-500 dark:text-slate-400">
             No loaded parcels match &ldquo;{searchText}&rdquo;.
           </div>
         ) : (
@@ -745,10 +745,10 @@ export function ParcelsPanel({
                   key={uid}
                   className={`flex items-start gap-2 px-2 py-1.5 rounded border transition-colors ${
                     isActive
-                      ? 'bg-amber-50 border-amber-300'
+                      ? 'bg-amber-50 dark:bg-amber-950/45 border-amber-300 dark:border-amber-700/80'
                       : isSelected
-                      ? 'bg-blue-50/70 border-blue-200'
-                      : 'bg-white border-slate-200/80 hover:bg-slate-50'
+                      ? 'bg-blue-50/70 dark:bg-blue-950/55 border-blue-200 dark:border-blue-800/80'
+                      : 'bg-white dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
                   <button
@@ -756,7 +756,7 @@ export function ParcelsPanel({
                     onClick={() => onToggleParcelSelection(parcel)}
                     aria-label={isSelected ? 'Deselect parcel' : 'Select parcel'}
                     className={`mt-0.5 shrink-0 cursor-pointer ${
-                      isSelected ? 'text-blue-700' : 'text-slate-400 hover:text-slate-700'
+                      isSelected ? 'text-blue-700 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                     }`}
                   >
                     {isSelected ? (
@@ -770,10 +770,10 @@ export function ParcelsPanel({
                     onClick={() => onSelectActiveParcel(parcel)}
                     className="flex-1 min-w-0 text-left cursor-pointer"
                   >
-                    <div className="text-xs font-medium text-slate-900 truncate">
+                    <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
                       {parcel.properties.owner}
                     </div>
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       <span className="truncate">{parcel.properties.parcelId}</span>
                       <span className="shrink-0">{formatAcres(parcel.properties.acreage)}</span>
                     </div>
@@ -782,7 +782,7 @@ export function ParcelsPanel({
               );
             })}
             {filteredParcels.length > 200 && (
-              <div className="text-[11px] text-center text-slate-500 py-1">
+              <div className="text-[11px] text-center text-slate-500 dark:text-slate-400 py-1">
                 Showing first 200 of {filteredParcels.length} matching parcels. Use filter to narrow.
               </div>
             )}

@@ -142,18 +142,18 @@ export function LayersPanel({
   };
 
   return (
-    <div className="divide-y divide-slate-200">
+    <div className="divide-y divide-slate-200 dark:divide-slate-800">
       {/* Section 1: Base Map Data Sources */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">Base Map Layers</h2>
+            <Layers className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Base Map Layers</h2>
           </div>
           <button
             type="button"
             onClick={onOpenCustomSourceModal}
-            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Source
@@ -168,8 +168,8 @@ export function LayersPanel({
                 key={src.id}
                 className={`group flex items-start justify-between gap-2 px-2.5 py-2 rounded-md border transition-colors ${
                   selected
-                    ? 'bg-blue-50/70 border-blue-200'
-                    : 'bg-white border-transparent hover:bg-slate-50 hover:border-slate-200'
+                    ? 'bg-blue-50/70 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/80'
+                    : 'bg-white dark:bg-transparent border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:border-slate-200 dark:hover:border-slate-700/80'
                 }`}
               >
                 <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer">
@@ -178,11 +178,11 @@ export function LayersPanel({
                     name="base-layer"
                     checked={selected}
                     onChange={() => onSelectBase(src.id)}
-                    className="mt-0.5 accent-blue-700 cursor-pointer"
+                    className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
                   />
                   <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-900 truncate">{src.name}</div>
-                    <div className="text-[11px] text-slate-500 truncate">
+                    <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{src.name}</div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                       {src.provider} · z{src.minZoom}–{src.maxZoom}
                     </div>
                   </div>
@@ -192,7 +192,7 @@ export function LayersPanel({
                     type="button"
                     onClick={() => onDeleteCustomSource(src.id)}
                     aria-label={`Remove ${src.name}`}
-                    className="p-1 text-slate-400 hover:text-rose-600 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                    className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -204,7 +204,7 @@ export function LayersPanel({
 
         {/* Base Opacity Slider */}
         <div className="pt-1 flex items-center justify-between gap-3">
-          <label htmlFor="base-opacity" className="text-xs text-slate-600 whitespace-nowrap">
+          <label htmlFor="base-opacity" className="text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
             Base Opacity
           </label>
           <input
@@ -215,9 +215,9 @@ export function LayersPanel({
             step={0.05}
             value={baseOpacity}
             onChange={(e) => onChangeBaseOpacity(Number(e.target.value))}
-            className="flex-1 accent-blue-700"
+            className="flex-1 accent-blue-700 dark:accent-blue-500"
           />
-          <span className="text-xs font-mono tabular-nums text-slate-600 w-9 text-right">
+          <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 w-9 text-right">
             {Math.round(baseOpacity * 100)}%
           </span>
         </div>
@@ -227,8 +227,8 @@ export function LayersPanel({
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ImageIcon className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">
+            <ImageIcon className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
               Imagery ({rasterOverlays.length})
             </h2>
           </div>
@@ -244,7 +244,7 @@ export function LayersPanel({
               type="button"
               disabled={isUploadingRaster}
               onClick={() => geotiffInputRef.current?.click()}
-              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 disabled:opacity-50 whitespace-nowrap cursor-pointer"
             >
               <FileUp className="w-3.5 h-3.5" />
               {isUploadingRaster ? 'Uploading…' : 'Upload Imagery'}
@@ -253,15 +253,15 @@ export function LayersPanel({
         </div>
 
         {rasterOverlays.length === 0 ? (
-          <div className="px-3 py-4 border border-dashed border-slate-200 rounded-md text-center space-y-2">
-            <p className="text-xs text-slate-500">
+          <div className="px-3 py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-md text-center space-y-2">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Upload georeferenced GeoTIFF (.tif, .tiff) or raster MBTiles (.mbtiles) imagery to overlay on the map and bake into MBTiles, KMZ, and Print exports.
             </p>
             <button
               type="button"
               disabled={isUploadingRaster}
               onClick={() => geotiffInputRef.current?.click()}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded transition-colors cursor-pointer"
             >
               {isUploadingRaster ? 'Processing Imagery…' : 'Select GeoTIFF or MBTiles'}
             </button>
@@ -276,7 +276,7 @@ export function LayersPanel({
               return (
                 <div
                   key={raster.id}
-                  className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2"
+                  className="p-2.5 bg-slate-50/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
@@ -287,15 +287,15 @@ export function LayersPanel({
                         title={raster.visible ? 'Hide on map & exports' : 'Show on map & bake into exports'}
                         className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
                           raster.visible
-                            ? 'text-blue-700 bg-blue-50'
-                            : 'text-slate-400 hover:text-slate-700'
+                            ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                            : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                         }`}
                       >
                         {raster.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                       </button>
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-900 truncate">{raster.name}</div>
-                        <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
+                        <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{raster.name}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate">
                           {metaLine}
                         </div>
                       </div>
@@ -306,7 +306,7 @@ export function LayersPanel({
                         onClick={() => onZoomToBounds(raster.bounds)}
                         title="Zoom to imagery extent"
                         aria-label={`Zoom to ${raster.name}`}
-                        className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer"
+                        className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer"
                       >
                         <Crosshair className="w-3.5 h-3.5" />
                       </button>
@@ -315,7 +315,7 @@ export function LayersPanel({
                         onClick={() => onDeleteRasterOverlay(raster.id)}
                         title="Remove imagery"
                         aria-label={`Remove ${raster.name}`}
-                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 rounded cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -324,7 +324,7 @@ export function LayersPanel({
 
                   {raster.visible && (
                     <div className="flex items-center gap-2 pl-7">
-                      <span className="text-[11px] text-slate-500">Opacity</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Opacity</span>
                       <input
                         type="range"
                         min={0.1}
@@ -332,9 +332,9 @@ export function LayersPanel({
                         step={0.05}
                         value={raster.opacity}
                         onChange={(e) => onChangeRasterOpacity(raster.id, Number(e.target.value))}
-                        className="flex-1 accent-blue-700"
+                        className="flex-1 accent-blue-700 dark:accent-blue-500"
                       />
-                      <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-8 text-right">
                         {Math.round(raster.opacity * 100)}%
                       </span>
                     </div>
@@ -350,29 +350,29 @@ export function LayersPanel({
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Package className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">
+            <Package className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
               Downloaded Tiles ({downloadedTileSets.length})
             </h2>
           </div>
           <button
             type="button"
             onClick={() => onNavigateTab('export')}
-            className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+            className="text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap cursor-pointer"
           >
             New Area
           </button>
         </div>
 
         {downloadedTileSets.length === 0 ? (
-          <div className="px-3 py-4 border border-dashed border-slate-200 rounded-md text-center space-y-2">
-            <p className="text-xs text-slate-500">
+          <div className="px-3 py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-md text-center space-y-2">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               No offline tile packages saved yet. Select an area to cache tiles and export MBTiles or KMZ imagery.
             </p>
             <button
               type="button"
               onClick={() => onNavigateTab('export')}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors cursor-pointer"
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded transition-colors cursor-pointer"
             >
               Select Area to Download
             </button>
@@ -382,7 +382,7 @@ export function LayersPanel({
             {downloadedTileSets.map((ts) => (
               <div
                 key={ts.id}
-                className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2"
+                className="p-2.5 bg-slate-50/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start gap-2 min-w-0">
@@ -393,15 +393,15 @@ export function LayersPanel({
                       title={ts.visible ? 'Hide on map' : 'Display offline tiles on map'}
                       className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
                         ts.visible
-                          ? 'text-blue-700 bg-blue-50'
-                          : 'text-slate-400 hover:text-slate-700'
+                          ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                          : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                       }`}
                     >
                       {ts.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                     </button>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-slate-900 truncate">{ts.name}</div>
-                      <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{ts.name}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
                         {ts.sourceName} · z{ts.minZoom}–{ts.maxZoom} · {ts.tileCount} tiles ·{' '}
                         {formatBytes(ts.sizeBytes)}
                       </div>
@@ -413,7 +413,7 @@ export function LayersPanel({
                       onClick={() => onZoomToBounds(ts.bounds)}
                       title="Zoom to extent"
                       aria-label="Zoom to tile package extent"
-                      className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer"
+                      className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer"
                     >
                       <Crosshair className="w-3.5 h-3.5" />
                     </button>
@@ -422,7 +422,7 @@ export function LayersPanel({
                       onClick={() => onDeleteTileSet(ts.id)}
                       title="Delete offline tiles"
                       aria-label={`Delete ${ts.name}`}
-                      className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                      className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 rounded cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -431,7 +431,7 @@ export function LayersPanel({
 
                 {ts.visible && (
                   <div className="flex items-center gap-2 pl-7">
-                    <span className="text-[11px] text-slate-500">Opacity</span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">Opacity</span>
                     <input
                       type="range"
                       min={0.1}
@@ -439,9 +439,9 @@ export function LayersPanel({
                       step={0.05}
                       value={ts.opacity}
                       onChange={(e) => onChangeTileSetOpacity(ts.id, Number(e.target.value))}
-                      className="flex-1 accent-blue-700"
+                      className="flex-1 accent-blue-700 dark:accent-blue-500"
                     />
-                    <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-8 text-right">
                       {Math.round(ts.opacity * 100)}%
                     </span>
                   </div>
@@ -452,7 +452,7 @@ export function LayersPanel({
                     type="button"
                     disabled={Boolean(busyLabel)}
                     onClick={() => onExportTileSetMbtiles(ts)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded transition-colors cursor-pointer"
                   >
                     <Download className="w-3 h-3" />
                     MBTiles
@@ -461,7 +461,7 @@ export function LayersPanel({
                     type="button"
                     disabled={Boolean(busyLabel)}
                     onClick={() => onExportTileSetKmz(ts)}
-                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 rounded transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded transition-colors cursor-pointer"
                   >
                     <Download className="w-3 h-3" />
                     KMZ
@@ -477,19 +477,19 @@ export function LayersPanel({
       <section className="p-4 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Landmark className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">Land Parcels (Tax GIS)</h2>
+            <Landmark className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">Land Parcels (Tax GIS)</h2>
           </div>
           <button
             type="button"
             onClick={() => onNavigateTab('parcels')}
-            className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+            className="text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap cursor-pointer"
           >
             Inspect &amp; Export
           </button>
         </div>
 
-        <div className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2">
+        <div className="p-2.5 bg-slate-50/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2 min-w-0">
               <button
@@ -499,8 +499,8 @@ export function LayersPanel({
                 title={parcelConfig.enabled ? 'Turn off Land Parcels' : 'Turn on Land Parcels'}
                 className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
                   parcelConfig.enabled
-                    ? 'text-blue-700 bg-blue-50'
-                    : 'text-slate-400 hover:text-slate-700'
+                    ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                    : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                 }`}
               >
                 {parcelConfig.enabled ? (
@@ -510,10 +510,10 @@ export function LayersPanel({
                 )}
               </button>
               <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-900">
+                <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
                   County / State Parcel Boundaries
                 </div>
-                <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
                   {parcelConfig.enabled
                     ? parcelSourceName
                       ? `${parcelSourceName} · ${parcelCount} in view`
@@ -526,7 +526,7 @@ export function LayersPanel({
 
           {parcelConfig.enabled && (
             <div className="flex items-center gap-2 pl-7">
-              <span className="text-[11px] text-slate-500">Opacity</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">Opacity</span>
               <input
                 type="range"
                 min={0.2}
@@ -534,9 +534,9 @@ export function LayersPanel({
                 step={0.05}
                 value={parcelConfig.opacity}
                 onChange={(e) => onChangeParcelsOpacity(Number(e.target.value))}
-                className="flex-1 accent-blue-700"
+                className="flex-1 accent-blue-700 dark:accent-blue-500"
               />
-              <span className="text-[11px] font-mono tabular-nums text-slate-500 w-8 text-right">
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-8 text-right">
                 {Math.round(parcelConfig.opacity * 100)}%
               </span>
             </div>
@@ -548,8 +548,8 @@ export function LayersPanel({
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Mountain className="w-4 h-4 text-slate-500" />
-            <h2 className="text-xs font-semibold text-slate-900">
+            <Mountain className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
               Custom Vector Layers ({vectorLayers.length})
             </h2>
           </div>
@@ -564,7 +564,7 @@ export function LayersPanel({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300 whitespace-nowrap cursor-pointer"
             >
               <FileUp className="w-3.5 h-3.5" />
               Import
@@ -577,35 +577,35 @@ export function LayersPanel({
           <button
             type="button"
             onClick={() => onStartDrawMode('draw-marker')}
-            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded transition-colors whitespace-nowrap cursor-pointer"
           >
             <MapPin className="w-3 h-3" /> Point
           </button>
           <button
             type="button"
             onClick={() => onStartDrawMode('draw-line')}
-            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded transition-colors whitespace-nowrap cursor-pointer"
           >
             <Spline className="w-3 h-3" /> Line
           </button>
           <button
             type="button"
             onClick={() => onStartDrawMode('draw-polygon')}
-            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors whitespace-nowrap cursor-pointer"
+            className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded transition-colors whitespace-nowrap cursor-pointer"
           >
             <Pentagon className="w-3 h-3" /> Polygon
           </button>
         </div>
 
         {vectorLayers.length === 0 ? (
-          <div className="px-3 py-4 border border-dashed border-slate-200 rounded-md text-center space-y-2">
-            <p className="text-xs text-slate-500">
+          <div className="px-3 py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-md text-center space-y-2">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Import GeoJSON, KML, or GPX files, draw custom features, or generate contours from USGS 3DEP 1m DEM.
             </p>
             <button
               type="button"
               onClick={() => onNavigateTab('contours')}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors cursor-pointer"
+              className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded transition-colors cursor-pointer"
             >
               Generate 3DEP Contours
             </button>
@@ -618,6 +618,8 @@ export function LayersPanel({
               const metaSummary =
                 layer.kind === 'contours' && layer.meta
                   ? `Contours · ${layer.geojson.features.length} lines · ${layer.meta.interval ?? ''} ${layer.meta.units ?? 'ft'}`
+                  : layer.kind === 'deed' && layer.meta?.deedTract
+                  ? `Deed Tract · ${layer.meta.deedTract.calls.length} calls · ${layer.meta.deedTract.distanceUnit}`
                   : layer.kind === 'parcels'
                   ? `Parcels · ${layer.geojson.features.length} tracts${layer.meta?.source ? ` · ${layer.meta.source}` : ''}`
                   : layer.kind === 'drawn'
@@ -627,7 +629,7 @@ export function LayersPanel({
               return (
                 <div
                   key={layer.id}
-                  className="p-2.5 bg-slate-50/70 border border-slate-200 rounded-md space-y-2"
+                  className="p-2.5 bg-slate-50/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
@@ -637,8 +639,8 @@ export function LayersPanel({
                         aria-label={layer.visible ? 'Hide vector layer' : 'Show vector layer'}
                         className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
                           layer.visible
-                            ? 'text-blue-700 bg-blue-50'
-                            : 'text-slate-400 hover:text-slate-700'
+                            ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                            : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
                         }`}
                       >
                         {layer.visible ? (
@@ -654,14 +656,14 @@ export function LayersPanel({
                       >
                         <div className="flex items-center gap-1.5">
                           <span
-                            className="w-2.5 h-2.5 rounded-xs shrink-0 border border-black/15"
+                            className="w-2.5 h-2.5 rounded-xs shrink-0 border border-black/15 dark:border-white/25"
                             style={{ backgroundColor: layer.color }}
                           />
-                          <span className="text-xs font-medium text-slate-900 truncate">
+                          <span className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
                             {layer.name}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5 truncate">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5 truncate">
                           {metaSummary}
                         </div>
                       </button>
@@ -674,7 +676,7 @@ export function LayersPanel({
                           onClick={() => onZoomToBounds(bounds)}
                           title="Zoom to layer"
                           aria-label={`Zoom to ${layer.name}`}
-                          className="p-1 text-slate-400 hover:text-slate-800 rounded cursor-pointer"
+                          className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer"
                         >
                           <Crosshair className="w-3.5 h-3.5" />
                         </button>
@@ -684,7 +686,7 @@ export function LayersPanel({
                         onClick={() => onDeleteVectorLayer(layer.id)}
                         title="Delete layer"
                         aria-label={`Delete ${layer.name}`}
-                        className="p-1 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                        className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 rounded cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -692,18 +694,18 @@ export function LayersPanel({
                   </div>
 
                   {isExpanded && (
-                    <div className="pl-7 pt-1 space-y-2 border-t border-slate-200/80">
+                    <div className="pl-7 pt-1 space-y-2 border-t border-slate-200/80 dark:border-slate-700/80">
                       <div className="flex items-center justify-between gap-2">
-                        <label className="text-[11px] text-slate-600">Color</label>
+                        <label className="text-[11px] text-slate-600 dark:text-slate-400">Color</label>
                         <input
                           type="color"
                           value={layer.color}
                           onChange={(e) => onUpdateVectorStyle(layer.id, { color: e.target.value })}
-                          className="w-7 h-5 border border-slate-300 rounded cursor-pointer"
+                          className="w-7 h-5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded cursor-pointer"
                         />
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-600 w-12">Stroke</span>
+                        <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Stroke</span>
                         <input
                           type="range"
                           min={0.5}
@@ -713,14 +715,14 @@ export function LayersPanel({
                           onChange={(e) =>
                             onUpdateVectorStyle(layer.id, { weight: Number(e.target.value) })
                           }
-                          className="flex-1 accent-blue-700"
+                          className="flex-1 accent-blue-700 dark:accent-blue-500"
                         />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 w-7 text-right">
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
                           {layer.weight}px
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-600 w-12">Opacity</span>
+                        <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Opacity</span>
                         <input
                           type="range"
                           min={0.1}
@@ -730,21 +732,21 @@ export function LayersPanel({
                           onChange={(e) =>
                             onUpdateVectorStyle(layer.id, { opacity: Number(e.target.value) })
                           }
-                          className="flex-1 accent-blue-700"
+                          className="flex-1 accent-blue-700 dark:accent-blue-500"
                         />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 w-7 text-right">
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
                           {Math.round(layer.opacity * 100)}%
                         </span>
                       </div>
                       {layer.kind === 'contours' && (
-                        <label className="flex items-center gap-2 text-[11px] text-slate-700 pt-0.5 cursor-pointer">
+                        <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={layer.showLabels !== false}
                             onChange={(e) =>
                               onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
                             }
-                            className="accent-blue-700 cursor-pointer"
+                            className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
                           />
                           <span>Show index elevation labels</span>
                         </label>
@@ -753,7 +755,7 @@ export function LayersPanel({
                         <button
                           type="button"
                           onClick={() => onExportVectorDxf(layer)}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/80 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
                           DXF
@@ -761,7 +763,7 @@ export function LayersPanel({
                         <button
                           type="button"
                           onClick={() => handleExportVectorGeoJson(layer)}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
                           GeoJSON
@@ -769,7 +771,7 @@ export function LayersPanel({
                         <button
                           type="button"
                           onClick={() => handleExportVectorKml(layer)}
-                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded cursor-pointer"
                         >
                           <Download className="w-3 h-3" />
                           KML

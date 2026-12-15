@@ -5,6 +5,7 @@ import { DxfExportModal } from './components/DxfExportModal';
 import { MapViewport } from './components/MapViewport';
 import { PrintPreviewModal } from './components/PrintPreviewModal';
 import { ContoursPanel } from './components/sidebar/ContoursPanel';
+import { DeedPlotPanel } from './components/sidebar/DeedPlotPanel';
 import { LayersPanel } from './components/sidebar/LayersPanel';
 import { ParcelsPanel } from './components/sidebar/ParcelsPanel';
 import { PrintPanel } from './components/sidebar/PrintPanel';
@@ -14,6 +15,7 @@ import type {
   BaseLayerSource,
   BoundingBox,
   ContourConfig,
+  DeedTractData,
   DownloadedTileSet,
   GeoJsonFeature,
   MapToolMode,
@@ -27,6 +29,12 @@ import type {
   WorkspaceTab,
 } from './types/map';
 import { BUILTIN_BASE_LAYERS, DEFAULT_WGS84_CRS } from './types/map';
+import {
+  buildDeedVectorLayer,
+  computeDeedTract,
+  DEED_TRACT_COLOR_PALETTE,
+  offsetLatLngByFeet,
+} from './utils/deedPlotter';
 import type { RenderedPrintSheet } from './utils/exporters';
 import {
   downloadAndSaveTileSet,
@@ -59,10 +67,30 @@ interface ToastNotice {
 }
 
 export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('topopress_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('layers');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [customSourceModalOpen, setCustomSourceModalOpen] = useState(false);
   const [dxfExportLayer, setDxfExportLayer] = useState<VectorLayer | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('topopress_theme', theme);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   // Base layers
   const [customSources, setCustomSources] = useState<BaseLayerSource[]>([]);
@@ -256,6 +284,23 @@ export default function App() {
     () => Array.from(selectedParcelMap.values()),
     [selectedParcelMap]
   );
+
+  // Deed Plotter (Carlson QDD.MMSS) Active Tract & Snap Anchor State
+  const [activeDeedTractId, setActiveDeedTractId] = useState<string | null>(null);
+  const [deedSnapVertexIndex, setDeedSnapVertexIndex] = useState<number>(0);
+  const deedSaveTimersRef = useRef<Map<string, number>>(new Map());
+
+  const deedLayers = useMemo(
+    () => vectorLayers.filter((l) => l.kind === 'deed' && Boolean(l.meta?.deedTract)),
+    [vectorLayers]
+  );
+
+  const resolvedActiveDeedTractId = useMemo(() => {
+    if (activeDeedTractId && deedLayers.some((l) => l.id === activeDeedTractId)) {
+      return activeDeedTractId;
+    }
+    return deedLayers[0]?.id ?? null;
+  }, [activeDeedTractId, deedLayers]);
 
   // Toast notifications
   const [toast, setToast] = useState<ToastNotice | null>(null);
@@ -888,12 +933,27 @@ export default function App() {
 
   const handleUpdateVectorStyle = async (
     id: string,
-    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'showLabels'>>
+    patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'showLabels' | 'visible'>>
   ) => {
     let updated: VectorLayer | null = null;
     setVectorLayers((prev) =>
       prev.map((l) => {
         if (l.id !== id) return l;
+        if (l.kind === 'deed' && l.meta?.deedTract && patch.showLabels !== undefined) {
+          const nextTract: DeedTractData = {
+            ...l.meta.deedTract,
+            showCallLabels: patch.showLabels,
+            showTractLabel: patch.showLabels,
+          };
+          updated = buildDeedVectorLayer(nextTract, {
+            color: patch.color ?? l.color,
+            weight: patch.weight ?? l.weight,
+            opacity: patch.opacity ?? l.opacity,
+            visible: patch.visible ?? l.visible,
+            createdAt: l.createdAt,
+          });
+          return updated;
+        }
         updated = { ...l, ...patch };
         return updated;
       })
@@ -903,9 +963,244 @@ export default function App() {
 
   const handleDeleteVectorLayer = async (id: string) => {
     setVectorLayers((prev) => prev.filter((l) => l.id !== id));
+    if (activeDeedTractId === id) {
+      setActiveDeedTractId(null);
+      setDeedSnapVertexIndex(0);
+      setToolMode((curr) =>
+        curr === 'deed-move' || curr === 'deed-snap' || curr === 'deed-set-pob' ? 'pan' : curr
+      );
+    }
     await deleteVectorLayer(id).catch(() => {});
     notify('Deleted vector layer.', 'info');
   };
+
+  // --- Deed Plotter (Carlson QDD.MMSS) Tract Management ---
+
+  const scheduleDeedPersist = useCallback((layer: VectorLayer, debounced: boolean) => {
+    const timers = deedSaveTimersRef.current;
+    const existing = timers.get(layer.id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      timers.delete(layer.id);
+    }
+    if (!debounced) {
+      saveVectorLayer(layer).catch(() => {});
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      timers.delete(layer.id);
+      saveVectorLayer(layer).catch(() => {});
+    }, 240);
+    timers.set(layer.id, timer);
+  }, []);
+
+  const handleSelectDeedTract = useCallback(
+    (id: string) => {
+      setActiveDeedTractId(id);
+      setDeedSnapVertexIndex(0);
+      if (activeTab !== 'deeds') {
+        setActiveTab('deeds');
+        setSidebarOpen(true);
+      }
+    },
+    [activeTab]
+  );
+
+  const handleCreateDeedTract = useCallback(() => {
+    const usedColors = new Set(deedLayers.map((l) => l.color.toLowerCase()));
+    const nextColor =
+      DEED_TRACT_COLOR_PALETTE.find((c) => !usedColors.has(c.toLowerCase())) ??
+      DEED_TRACT_COLOR_PALETTE[deedLayers.length % DEED_TRACT_COLOR_PALETTE.length];
+
+    const id = `deed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const tractNumber = deedLayers.length + 1;
+    const newTract: DeedTractData = {
+      id,
+      name: `Tract ${tractNumber}`,
+      pob: {
+        lat: Math.round(viewportInfo.center.lat * 1e6) / 1e6,
+        lng: Math.round(viewportInfo.center.lng * 1e6) / 1e6,
+      },
+      distanceUnit: 'ft',
+      rotationDeg: 0,
+      closed: true,
+      showCallLabels: true,
+      showTractLabel: true,
+      calls: [],
+    };
+    const newLayer = buildDeedVectorLayer(newTract, {
+      color: nextColor,
+      weight: 2.4,
+      opacity: 0.95,
+      visible: true,
+      createdAt: Date.now(),
+    });
+    setVectorLayers((prev) => [newLayer, ...prev]);
+    setActiveDeedTractId(id);
+    setDeedSnapVertexIndex(0);
+    saveVectorLayer(newLayer).catch(() => {});
+    notify(`Created "${newTract.name}" at current map center.`, 'success');
+  }, [deedLayers, viewportInfo.center.lat, viewportInfo.center.lng, notify]);
+
+  const handleDuplicateDeedTract = useCallback(
+    (layer: VectorLayer) => {
+      const src = layer.meta?.deedTract;
+      if (!src) return;
+      const usedColors = new Set(deedLayers.map((l) => l.color.toLowerCase()));
+      const nextColor =
+        DEED_TRACT_COLOR_PALETTE.find((c) => !usedColors.has(c.toLowerCase())) ??
+        DEED_TRACT_COLOR_PALETTE[(deedLayers.length + 1) % DEED_TRACT_COLOR_PALETTE.length];
+
+      const id = `deed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const shiftedPob = offsetLatLngByFeet(src.pob, 60, -60);
+      const copyTract: DeedTractData = {
+        ...src,
+        id,
+        name: `${src.name} (Copy)`,
+        pob: {
+          lat: Math.round(shiftedPob.lat * 1e6) / 1e6,
+          lng: Math.round(shiftedPob.lng * 1e6) / 1e6,
+        },
+        calls: src.calls.map((c, i) => ({
+          ...c,
+          id: `call_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 5)}`,
+        })),
+      };
+      const copyLayer = buildDeedVectorLayer(copyTract, {
+        color: nextColor,
+        weight: layer.weight,
+        opacity: layer.opacity,
+        visible: true,
+        createdAt: Date.now(),
+      });
+      setVectorLayers((prev) => [copyLayer, ...prev]);
+      setActiveDeedTractId(id);
+      setDeedSnapVertexIndex(0);
+      saveVectorLayer(copyLayer).catch(() => {});
+      notify(`Duplicated "${src.name}".`, 'success');
+    },
+    [deedLayers, notify]
+  );
+
+  const handleUpdateDeedTractData = useCallback(
+    (id: string, updater: (prev: DeedTractData) => DeedTractData, debouncedPersist = false) => {
+      let rebuilt: VectorLayer | null = null;
+      setVectorLayers((prev) =>
+        prev.map((l) => {
+          if (l.id !== id || l.kind !== 'deed' || !l.meta?.deedTract) return l;
+          const nextTract = updater(l.meta.deedTract);
+          rebuilt = buildDeedVectorLayer(nextTract, {
+            color: l.color,
+            weight: l.weight,
+            opacity: l.opacity,
+            visible: l.visible,
+            createdAt: l.createdAt,
+          });
+          return rebuilt;
+        })
+      );
+      if (rebuilt) {
+        scheduleDeedPersist(rebuilt, debouncedPersist);
+      }
+    },
+    [scheduleDeedPersist]
+  );
+
+  const handleMoveDeedTract = useCallback(
+    (id: string, dLat: number, dLng: number) => {
+      handleUpdateDeedTractData(
+        id,
+        (prev) => ({
+          ...prev,
+          pob: {
+            lat: prev.pob.lat + dLat,
+            lng: prev.pob.lng + dLng,
+          },
+        }),
+        true
+      );
+    },
+    [handleUpdateDeedTractData]
+  );
+
+  const handleSetDeedPob = useCallback(
+    (id: string, pob: { lat: number; lng: number }, snappedLabel?: string) => {
+      handleUpdateDeedTractData(
+        id,
+        (prev) => ({
+          ...prev,
+          pob: {
+            lat: Math.round(pob.lat * 1e7) / 1e7,
+            lng: Math.round(pob.lng * 1e7) / 1e7,
+          },
+        }),
+        false
+      );
+      if (snappedLabel) {
+        notify(`POB snapped to ${snappedLabel}.`, 'success');
+      } else {
+        notify(`Updated POB to ${pob.lat.toFixed(6)}, ${pob.lng.toFixed(6)}.`, 'success');
+      }
+    },
+    [handleUpdateDeedTractData, notify]
+  );
+
+  const handleSnapDeedCorner = useCallback(
+    (
+      id: string,
+      vertexIndex: number,
+      target: { lat: number; lng: number },
+      snappedLabel?: string
+    ) => {
+      handleUpdateDeedTractData(
+        id,
+        (prev) => {
+          const computed = computeDeedTract(prev);
+          const corner = computed.verticesLatLng[vertexIndex] ?? computed.verticesLatLng[0];
+          const dLat = target.lat - corner.lat;
+          const dLng = target.lng - corner.lng;
+          return {
+            ...prev,
+            pob: {
+              lat: Math.round((prev.pob.lat + dLat) * 1e7) / 1e7,
+              lng: Math.round((prev.pob.lng + dLng) * 1e7) / 1e7,
+            },
+          };
+        },
+        false
+      );
+      const cornerLabel = vertexIndex === 0 ? 'POB' : `Corner ${vertexIndex + 1}`;
+      if (snappedLabel) {
+        notify(`Snapped ${cornerLabel} to ${snappedLabel}.`, 'success');
+      } else {
+        notify(`Moved ${cornerLabel} to ${target.lat.toFixed(6)}, ${target.lng.toFixed(6)}.`, 'success');
+      }
+    },
+    [handleUpdateDeedTractData, notify]
+  );
+
+  const handleExportDeedGeoJson = useCallback(
+    (layer: VectorLayer) => {
+      const blob = new Blob([JSON.stringify(layer.geojson, null, 2)], {
+        type: 'application/geo+json',
+      });
+      const slug = layer.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'deed_tract';
+      triggerFileDownload(blob, `${slug}.geojson`);
+      notify(`Exported "${layer.name}" as GeoJSON.`, 'success');
+    },
+    [notify]
+  );
+
+  const handleExportDeedKml = useCallback(
+    (layer: VectorLayer) => {
+      const kml = geoJsonToKml(layer.name, layer.geojson, layer.color, layer.weight);
+      const blob = new Blob([kml], { type: 'application/vnd.google-earth.kml+xml' });
+      const slug = layer.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'deed_tract';
+      triggerFileDownload(blob, `${slug}.kml`);
+      notify(`Exported "${layer.name}" as KML with bearing & distance attributes.`, 'success');
+    },
+    [notify]
+  );
 
   // --- USGS 3DEP 1m DEM Contour Generation ---
 
@@ -1268,10 +1563,11 @@ export default function App() {
     export: 'Tile & Imagery Export',
     contours: 'USGS 3DEP 1m Contours',
     parcels: 'Land Parcels & Tax GIS',
+    deeds: 'Deed Plotter (Carlson QDD.MMSS)',
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 text-slate-900">
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       <TopBar
         activeTab={activeTab}
         onTabChange={(tab) => {
@@ -1280,14 +1576,16 @@ export default function App() {
         }}
         onOpenPrintPreview={() => runPrintRender('preview')}
         isRenderingPrint={isRenderingPrint}
+        theme={theme}
+        onToggleTheme={toggleTheme}
       />
 
       <div className="flex-1 flex min-h-0 relative">
         {/* Left Precision Management Sidebar */}
         {sidebarOpen ? (
-          <aside className="w-[348px] max-w-[88vw] shrink-0 bg-white border-r border-slate-200 flex flex-col min-h-0 z-20">
-            <div className="h-11 px-4 border-b border-slate-200 flex items-center justify-between shrink-0 bg-slate-50/70">
-              <h1 className="text-xs font-semibold tracking-tight text-slate-900">
+          <aside className="w-[348px] max-w-[88vw] shrink-0 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col min-h-0 z-20 transition-colors">
+            <div className="h-11 px-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0 bg-slate-50/70 dark:bg-slate-900/90">
+              <h1 className="text-xs font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                 {sidebarTitle[activeTab]}
               </h1>
               <button
@@ -1295,7 +1593,7 @@ export default function App() {
                 onClick={() => setSidebarOpen(false)}
                 aria-label="Collapse sidebar"
                 title="Collapse sidebar"
-                className="p-1 text-slate-400 hover:text-slate-700 rounded transition-colors cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 rounded transition-colors cursor-pointer"
               >
                 <PanelLeftClose className="w-4 h-4" />
               </button>
@@ -1441,6 +1739,31 @@ export default function App() {
                   onSaveAsVectorLayer={handleSaveParcelsAsVectorLayer}
                 />
               )}
+
+              {activeTab === 'deeds' && (
+                <DeedPlotPanel
+                  deedLayers={deedLayers}
+                  activeTractId={resolvedActiveDeedTractId}
+                  onSelectTract={(id) => {
+                    setActiveDeedTractId(id);
+                    setDeedSnapVertexIndex(0);
+                  }}
+                  onCreateTract={handleCreateDeedTract}
+                  onDuplicateTract={handleDuplicateDeedTract}
+                  onDeleteTract={handleDeleteVectorLayer}
+                  onUpdateTractData={(id, updater) => handleUpdateDeedTractData(id, updater, false)}
+                  onUpdateTractStyle={handleUpdateVectorStyle}
+                  viewportCenter={viewportInfo.center}
+                  toolMode={toolMode}
+                  onChangeToolMode={setToolMode}
+                  snapVertexIndex={deedSnapVertexIndex}
+                  onChangeSnapVertexIndex={setDeedSnapVertexIndex}
+                  onZoomToBounds={handleZoomToBounds}
+                  onExportGeoJson={handleExportDeedGeoJson}
+                  onExportKml={handleExportDeedKml}
+                  onExportDxf={(layer) => setDxfExportLayer(layer)}
+                />
+              )}
             </div>
           </aside>
         ) : (
@@ -1449,7 +1772,7 @@ export default function App() {
             onClick={() => setSidebarOpen(true)}
             aria-label="Open sidebar"
             title="Open sidebar"
-            className="absolute top-3.5 left-3.5 z-[450] bg-white border border-slate-300 rounded-md p-2 shadow-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+            className="absolute top-3.5 left-3.5 z-[450] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md p-2 shadow-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
           >
             <PanelLeftOpen className="w-4 h-4" />
           </button>
@@ -1469,6 +1792,12 @@ export default function App() {
           parcelMultiSelectMode={parcelMultiSelectMode}
           onClickParcel={handleClickParcel}
           onBoxSelectParcels={handleBoxSelectParcels}
+          activeDeedTractId={resolvedActiveDeedTractId}
+          deedSnapVertexIndex={deedSnapVertexIndex}
+          onSelectDeedTract={handleSelectDeedTract}
+          onMoveDeedTract={handleMoveDeedTract}
+          onSetDeedPob={handleSetDeedPob}
+          onSnapDeedCorner={handleSnapDeedCorner}
           printConfig={printConfig}
           onUpdatePrintCenter={(center) => setPrintConfig((prev) => ({ ...prev, center }))}
           aoiBounds={aoiBounds}
@@ -1486,10 +1815,10 @@ export default function App() {
             role="status"
             className={`fixed bottom-5 right-5 z-[900] max-w-sm px-3.5 py-2.5 rounded-md border shadow-md flex items-center gap-3 text-xs font-medium ${
               toast.tone === 'error'
-                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                ? 'bg-rose-50 dark:bg-rose-950/90 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
                 : toast.tone === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-slate-900 border-slate-800 text-white'
+                ? 'bg-emerald-50 dark:bg-emerald-950/90 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                : 'bg-slate-900 dark:bg-slate-800 border-slate-800 dark:border-slate-700 text-white'
             }`}
           >
             <span className="flex-1">{toast.message}</span>

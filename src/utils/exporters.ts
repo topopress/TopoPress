@@ -9,6 +9,7 @@ import type {
   RasterOverlay,
   VectorLayer,
 } from '../types/map';
+import { computeDeedTract } from './deedPlotter';
 import { US_SURVEY_FEET_PER_METER } from './dxfExporter';
 import {
   buildProxyTileUrl,
@@ -231,24 +232,46 @@ function drawVectorsOnMapRect(
       if (!geom) continue;
       const props = feature.properties || {};
       const isIndex = Boolean(props.isIndex);
+      const deedRole = layer.kind === 'deed' ? String(props.deedRole || '') : '';
       const baseWeight = Math.max(0.75, layer.weight) * scaleFactor;
       ctx.lineWidth = layer.kind === 'contours' ? (isIndex ? baseWeight * 1.85 : baseWeight * 0.85) : baseWeight;
 
       if (geom.type === 'Point') {
         const [lng, lat] = geom.coordinates as [number, number];
         const [px, py] = project(lng, lat);
-        const r = 4.5 * scaleFactor;
-        ctx.beginPath();
-        ctx.arc(px, py, r, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.5 * scaleFactor;
-        ctx.stroke();
-        ctx.strokeStyle = layer.color;
+        if (layer.kind === 'deed' && deedRole === 'pob') {
+          const d = 4.5 * scaleFactor;
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(px, py - d);
+          ctx.lineTo(px + d, py);
+          ctx.lineTo(px, py + d);
+          ctx.lineTo(px - d, py);
+          ctx.closePath();
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.4 * scaleFactor;
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          const r = 4.5 * scaleFactor;
+          ctx.beginPath();
+          ctx.arc(px, py, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.5 * scaleFactor;
+          ctx.stroke();
+          ctx.strokeStyle = layer.color;
+        }
       } else if (geom.type === 'LineString') {
         const coords = geom.coordinates as [number, number][];
         if (coords.length < 2) continue;
         const projected: Array<[number, number]> = new Array(coords.length);
+        ctx.save();
+        if (deedRole === 'closing-tie') {
+          ctx.setLineDash([6 * scaleFactor, 4.5 * scaleFactor]);
+          ctx.globalAlpha = layer.opacity * 0.75;
+        }
         ctx.beginPath();
         coords.forEach(([lng, lat], idx) => {
           const pt = project(lng, lat);
@@ -257,6 +280,7 @@ function drawVectorsOnMapRect(
           else ctx.lineTo(pt[0], pt[1]);
         });
         ctx.stroke();
+        ctx.restore();
 
         if (allowLayerLabels && isIndex && props.elevation !== undefined) {
           const elevNum = Number(props.elevation);
@@ -307,11 +331,86 @@ function drawVectorsOnMapRect(
           });
           ctx.closePath();
           ctx.save();
-          ctx.globalAlpha = layer.opacity * 0.18;
+          ctx.globalAlpha = layer.opacity * (layer.kind === 'deed' ? 0.12 : 0.18);
           ctx.fill();
           ctx.restore();
           ctx.stroke();
         }
+      }
+    }
+
+    // Draw recorded-plat bearing/distance call labels & tract centroid label for Deed layers
+    if (layer.kind === 'deed' && layer.meta?.deedTract) {
+      const tract = layer.meta.deedTract;
+      const computed = computeDeedTract(tract);
+      const [cx, cy] = project(computed.centroidLatLng.lng, computed.centroidLatLng.lat);
+      const callFontPx = Math.max(8, Math.round(9.5 * scaleFactor * 10) / 10);
+
+      if (tract.showCallLabels !== false) {
+        ctx.save();
+        ctx.font = `700 ${callFontPx}px "IBM Plex Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
+        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+        ctx.fillStyle = layer.color;
+
+        for (const seg of computed.segments) {
+          const [x1, y1] = project(seg.startLatLng.lng, seg.startLatLng.lat);
+          const [x2, y2] = project(seg.endLatLng.lng, seg.endLatLng.lat);
+          const dx = x2 - x1;
+          const dy = y2 - y1;
+          const segPx = Math.hypot(dx, dy);
+          if (segPx < 24 * scaleFactor) continue;
+
+          let angle = Math.atan2(dy, dx);
+          if (angle > Math.PI / 2) angle -= Math.PI;
+          if (angle < -Math.PI / 2) angle += Math.PI;
+
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          let nx = -dy / segPx;
+          let ny = dx / segPx;
+          if (computed.segments.length >= 3) {
+            if (nx * (mx - cx) + ny * (my - cy) < 0) {
+              nx = -nx;
+              ny = -ny;
+            }
+          }
+          const off = 9.5 * scaleFactor;
+          const lx = mx + nx * off;
+          const ly = my + ny * off;
+
+          ctx.save();
+          ctx.translate(lx, ly);
+          ctx.rotate(angle);
+          ctx.strokeText(seg.platLabel, 0, 0);
+          ctx.fillText(seg.platLabel, 0, 0);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      if (tract.showTractLabel !== false && computed.segments.length >= 3) {
+        const titlePx = Math.max(9.5, Math.round(11 * scaleFactor * 10) / 10);
+        const subPx = Math.max(8.5, Math.round(9.5 * scaleFactor * 10) / 10);
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.strokeStyle = 'rgba(255,255,255,0.96)';
+        ctx.fillStyle = layer.color;
+
+        ctx.font = `700 ${titlePx}px "Plus Jakarta Sans", sans-serif`;
+        ctx.lineWidth = Math.max(3, 3.6 * scaleFactor);
+        ctx.strokeText(tract.name, cx, cy - subPx * 0.65);
+        ctx.fillText(tract.name, cx, cy - subPx * 0.65);
+
+        ctx.font = `600 ${subPx}px "IBM Plex Mono", monospace`;
+        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
+        const acLabel = `${computed.acres.toFixed(2)} Acres`;
+        ctx.strokeText(acLabel, cx, cy + subPx * 0.7);
+        ctx.fillText(acLabel, cx, cy + subPx * 0.7);
+        ctx.restore();
       }
     }
 
