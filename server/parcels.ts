@@ -1,8 +1,14 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import {
+  fetchOpenLandParcelDetail,
+  getOpenLandCountyInfo,
+  queryOpenLandCountyParcels,
+  type OpenLandCountyInfo,
+} from './openland.ts';
 
-export type ParcelSourceScope = 'county' | 'state' | 'custom';
-export type ParcelSourcePreference = 'auto' | 'state' | 'custom';
+export type ParcelSourceScope = 'county' | 'state' | 'openland' | 'custom';
+export type ParcelSourcePreference = 'auto' | 'state' | 'openland' | 'custom';
 
 export interface ParcelQueryRequest {
   north: number;
@@ -11,6 +17,7 @@ export interface ParcelQueryRequest {
   west: number;
   sourcePreference?: ParcelSourcePreference;
   customServiceUrl?: string;
+  openlandSessionToken?: string;
 }
 
 export interface NormalizedParcelProperties {
@@ -800,9 +807,9 @@ function buildCompositeAddress(attrs: Record<string, unknown>): string {
   ]);
   if (direct) {
     const cleaned = direct.replace(/\s*,\s*/g, ', ').replace(/\s{2,}/g, ' ').trim();
-    const sCity = pickStringAttr(attrs, [/^(PHYSICAL_?CITY|SAMS_?CITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY)$/i]);
-    const sState = pickStringAttr(attrs, [/^(SAMS_?STATE|PHYSICAL_?STATE|SITE_?STATE)$/i]);
-    const sZip = pickStringAttr(attrs, [/^(PHYSICAL_?ZIP|SAMS_?ZIP|SITE_?ZIP)$/i]);
+    const sCity = pickStringAttr(attrs, [/^(PHYSICAL_?CITY|SAMS_?CITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY|SCITY)$/i]);
+    const sState = pickStringAttr(attrs, [/^(SAMS_?STATE|PHYSICAL_?STATE|SITE_?STATE|STATE2)$/i]);
+    const sZip = pickStringAttr(attrs, [/^(PHYSICAL_?ZIP|SAMS_?ZIP|SITE_?ZIP|SZIP)$/i]);
     if (sCity && !cleaned.toLowerCase().includes(sCity.toLowerCase())) {
       const tail = [sCity, [sState, sZip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
       return tail ? `${cleaned}, ${tail}` : cleaned;
@@ -814,7 +821,7 @@ function buildCompositeAddress(attrs: Record<string, unknown>): string {
   const prx = pickStringAttr(attrs, [/^(STR_?PRX|STRPRX|PRE_?DIR|ST_?PRE|DIR|PHYSICAL_?DIRECTION)$/i]);
   const street = pickStringAttr(attrs, [/^(STREET|STR_?NAME|ST_?NAME|ROAD_?NAME|RD_?NAME|PHYSICAL_?STREET)$/i]);
   const suf = pickStringAttr(attrs, [/^(STR_?SUF|STRSUF|ST_?TYPE|ST_?SUF|SUFFIX|PHYSICAL_?SUFFIX)$/i]);
-  const city = pickStringAttr(attrs, [/^(STR_?CITY|STRCITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY|PHYSICAL_?CITY|SAMS_?CITY|CITY|MUNI)$/i]);
+  const city = pickStringAttr(attrs, [/^(STR_?CITY|STRCITY|SITE_?CITY|SITUS_?CITY|PHY_?CITY|PHYSICAL_?CITY|SAMS_?CITY|SCITY|CITY|MUNI)$/i]);
 
   const streetPart = [num, prx, street, suf].filter(Boolean).join(' ').trim();
   if (streetPart && city) return `${streetPart}, ${city}`;
@@ -823,11 +830,11 @@ function buildCompositeAddress(attrs: Record<string, unknown>): string {
 
 function buildMailingAddress(attrs: Record<string, unknown>): string {
   const direct = pickStringAttr(attrs, [
-    /^(MAIL_?ADDR|MAILADD|MAILING_?ADDR|PSTLADRESS|PSTL_?ADDR|OWN_?ADDR|OWNER_?ADDR|FULL_?OWNER_?ADDRESS|MADDR|MAIL_?ADD1|ADDR_?MAIL)$/i,
+    /^(MAIL_?ADDR|MAILADD|MAILING_?ADDR|MAILING_?ADDRESS|PSTLADRESS|PSTL_?ADDR|OWN_?ADDR|OWNER_?ADDR|FULL_?OWNER_?ADDRESS|MADDR|MAIL_?ADD1|ADDR_?MAIL)$/i,
     /MAIL.*ADDR|PSTL.*ADDR|OWNER.*ADDR/i,
   ]);
   const mCity = pickStringAttr(attrs, [/^(MCITY|MAIL_?CITY|OWN_?CITY|OWNER_?CITY|PSTL_?CITY)$/i]);
-  const mState = pickStringAttr(attrs, [/^(MSTATE|MAIL_?STATE|OWN_?STATE|OWNER_?STATE_?CODE|PSTL_?STATE)$/i]);
+  const mState = pickStringAttr(attrs, [/^(MSTATE|MAIL_?STATE|MAIL_?STATE2|OWN_?STATE|OWNER_?STATE_?CODE|PSTL_?STATE)$/i]);
   const mZip = pickStringAttr(attrs, [/^(MZIP|MAIL_?ZIP|OWN_?ZIP|OWNER_?ZIP_?CODE|PSTL_?ZIP)$/i]);
 
   if (direct) {
@@ -853,7 +860,7 @@ function buildMailingAddress(attrs: Record<string, unknown>): string {
 
 function buildOwnerName(attrs: Record<string, unknown>): string {
   const o1 = pickStringAttr(attrs, [
-    /^(FULL_?OWNER_?NAME|OWNNAME|OWN_?NAME|OWNER_?NAME|OWNER_?FULL|OWNER1|OWNERNME1|OWNER_?1|OWN1|OWNER|TAXPAYER|TAXPAYER_?NAME|NAME_?1|GRANTEE|DEED_?HOLDER|PROP_?OWNER)$/i,
+    /^(FULL_?OWNER_?NAME|OWNNAME|OWN_?NAME|OWNER_?NAME|OWNER_?FULL|OWNER1|OWNERNME1|OWNER_?1|OWN1|OWNER|OWNER_?STANDARDIZED|TAXPAYER|TAXPAYER_?NAME|NAME_?1|GRANTEE|DEED_?HOLDER|PROP_?OWNER)$/i,
     /OWNER.*NAME|OWN.*NAME|TAXPAYER/i,
     /^NAME$/i,
   ]);
@@ -899,7 +906,7 @@ function normalizeParcelFeature(
   const parcelId =
     pickStringAttr(rawProps, [
       /^GISPID$/i,
-      /^(PARCEL_?ID|PARCELID|PARCEL_?NO|PARCELNO|PARNO|TAX_?PARCEL_?ID|TAXPARCELID|APN|PIN|PIN_?NO|MAP_?NUMBER|MAPNUMBER|GISLINK|TAX_?MAP_?|REMAP|ACCT_?ID|ACCTID|ACCOUNT_?NO|ACCOUNTNO|PARCEL_?NUM|PARCELNUM|MAP_?PAR_?ID|GIS_?PIN|TMK|PID|GPIN|VGIN_?QPID|SBL|PRINT_?KEY|ALT_?PARNO)$/i,
+      /^(PARCELNUMB|PARCEL_?ID|PARCELID|PARCEL_?NO|PARCELNO|PARNO|TAX_?PARCEL_?ID|TAXPARCELID|APN|PIN|PIN_?NO|MAP_?NUMBER|MAPNUMBER|GISLINK|TAX_?MAP_?|REMAP|ACCT_?ID|ACCTID|ACCOUNT_?NO|ACCOUNTNO|PARCEL_?NUM|PARCELNUM|MAP_?PAR_?ID|GIS_?PIN|TMK|PID|GPIN|VGIN_?QPID|SBL|PRINT_?KEY|ALT_?PARNO|LL_?UUID|OPENLAND_?PARCEL_?ID)$/i,
       /PARCEL.*(ID|NO|NUM)|APN|TAX.*ID|ACCT/i,
       /^(OBJECTID|FID|OID|GID)$/i,
     ]) || `PARCEL-${idx + 1}`;
@@ -907,7 +914,7 @@ function normalizeParcelFeature(
   const owner = buildOwnerName(rawProps) || 'Not Listed in Public GIS';
 
   let acreage = pickNumberAttr(rawProps, [
-    /^(GIS_?ACRES|GISACRES|CALC_?ACRES|CALCACRES|DEED_?ACRES|DEEDED_?ACRES|ACREAGE|ACRES|ACRE|LAND_?ACRES|TOTAL_?ACRES|ASSESSED_?ACRES|TAX_?ACRES|ACRES_?CALC|ACRES_?POLY|LEGAL_?ACRES|GROSS_?ACRES|NET_?ACRES|PARCEL_?ACRES)$/i,
+    /^(GIS_?ACRES|GISACRES|LL_?GISACRE|CALC_?ACRES|CALCACRES|DEED_?ACRES|DEEDED_?ACRES|ACREAGE|ACRES|ACRE|LAND_?ACRES|TOTAL_?ACRES|ASSESSED_?ACRES|TAX_?ACRES|ACRES_?CALC|ACRES_?POLY|LEGAL_?ACRES|GROSS_?ACRES|NET_?ACRES|PARCEL_?ACRES)$/i,
     /ACRE/i,
   ]);
   let acreageSource: 'attribute' | 'calculated' | null = null;
@@ -1335,10 +1342,100 @@ async function queryArcGisParcelLayer(
   };
 }
 
-// --- Main Orchestrator: County/Locality GIS First → State GIS Fallback ---
+// --- Helper: On-Demand OpenLand Parcel Attribute Enrichment ---
+
+export async function fetchNormalizedOpenLandParcelDetail(params: {
+  parcelId: string;
+  stateFips: string;
+  countyName?: string;
+  countyFips?: string;
+  stateCode?: string;
+  stateName?: string;
+  sourceName?: string;
+  geometry: ParcelFeature['geometry'];
+  sessionToken?: string | null;
+}): Promise<NormalizedParcelProperties | null> {
+  const detail = await fetchOpenLandParcelDetail(
+    params.parcelId,
+    params.stateFips,
+    params.sessionToken
+  );
+  if (!detail) return null;
+  const juris: JurisdictionInfo | null =
+    params.countyName && params.stateCode
+      ? {
+          countyName: params.countyName,
+          countyFips: params.countyFips || '',
+          stateCode: params.stateCode,
+          stateName: params.stateName || params.stateCode,
+        }
+      : null;
+  const feature = normalizeParcelFeature(
+    params.geometry,
+    detail,
+    0,
+    juris,
+    params.sourceName || 'OpenLand Parcel Observatory',
+    'openland'
+  );
+  return feature.properties;
+}
+
+// --- Helper: Run OpenLand Parcel Observatory Query for a Specific County ---
+
+async function runOpenLandCountyQuery(params: {
+  jurisdiction: JurisdictionInfo;
+  jurisdictionLabel: string;
+  bbox: { north: number; south: number; east: number; west: number };
+  sessionToken?: string;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+}): Promise<ParcelQueryResult> {
+  const { jurisdiction, jurisdictionLabel, bbox, sessionToken, fallbackUsed, fallbackReason } = params;
+  const ol = await queryOpenLandCountyParcels({
+    countyFips: jurisdiction.countyFips,
+    stateAbbr: jurisdiction.stateCode,
+    bbox,
+    sessionToken,
+    maxRecords: 1500,
+  });
+
+  const sourceName = `OpenLand Parcel Observatory (${ol.countyInfo.countyName || jurisdiction.countyName} County, ${ol.countyInfo.stateAbbr || jurisdiction.stateCode})`;
+  const features: ParcelFeature[] = ol.parcels.map((raw, idx) =>
+    normalizeParcelFeature(raw.geometry, raw.properties, idx, jurisdiction, sourceName, 'openland')
+  );
+
+  return {
+    geojson: { type: 'FeatureCollection', features },
+    meta: {
+      jurisdiction: jurisdictionLabel,
+      countyName: jurisdiction.countyName,
+      countyFips: jurisdiction.countyFips,
+      stateCode: jurisdiction.stateCode,
+      stateName: jurisdiction.stateName,
+      sourceScope: 'openland',
+      sourceName,
+      serviceUrl: `https://openlandtool.org/counties/${jurisdiction.countyFips}`,
+      fallbackUsed,
+      fallbackReason,
+      featureCount: features.length,
+      exceededTransferLimit: ol.exceededTransferLimit,
+    },
+  };
+}
+
+// --- Main Orchestrator: County/Locality GIS First → State GIS → OpenLand Parcel Observatory Fallback ---
 
 export async function queryParcelsForBounds(req: ParcelQueryRequest): Promise<ParcelQueryResult> {
-  const { north, south, east, west, sourcePreference = 'auto', customServiceUrl } = req;
+  const {
+    north,
+    south,
+    east,
+    west,
+    sourcePreference = 'auto',
+    customServiceUrl,
+    openlandSessionToken,
+  } = req;
   const centerLat = (north + south) / 2;
   const centerLng = (east + west) / 2;
   const bbox = { north, south, east, west };
@@ -1347,6 +1444,22 @@ export async function queryParcelsForBounds(req: ParcelQueryRequest): Promise<Pa
   const jurisdictionLabel = jurisdiction
     ? `${jurisdiction.countyName}, ${jurisdiction.stateName}`
     : `${centerLat.toFixed(4)}, ${centerLng.toFixed(4)}`;
+
+  // Option 0: Explicit OpenLand Parcel Observatory mode
+  if (sourcePreference === 'openland') {
+    if (!jurisdiction || !jurisdiction.countyFips) {
+      throw new Error(
+        'Unable to identify a US county FIPS for this map view to query OpenLand Parcel Observatory.'
+      );
+    }
+    return runOpenLandCountyQuery({
+      jurisdiction,
+      jurisdictionLabel,
+      bbox,
+      sessionToken: openlandSessionToken,
+      fallbackUsed: false,
+    });
+  }
 
   // Option 1: Explicit user-supplied Custom County/Locality ArcGIS REST URL
   if (sourcePreference === 'custom' && customServiceUrl && customServiceUrl.trim()) {
@@ -1698,8 +1811,40 @@ export async function queryParcelsForBounds(req: ParcelQueryRequest): Promise<Pa
       stateServiceCache.set(stateCode, null);
     }
 
+    // Option 4: OpenLand Parcel Observatory County Fallback (when County + State GIS return no data)
+    if (jurisdiction.countyFips) {
+      try {
+        const olResult = await runOpenLandCountyQuery({
+          jurisdiction,
+          jurisdictionLabel,
+          bbox,
+          sessionToken: openlandSessionToken,
+          fallbackUsed: true,
+          fallbackReason: `No public County or State Tax GIS returned parcels for ${jurisdictionLabel}; loaded from OpenLand Parcel Observatory.`,
+        });
+        if (olResult.geojson.features.length > 0) {
+          return olResult;
+        }
+      } catch (olErr) {
+        const typedErr = olErr as Error & {
+          code?: string;
+          openlandCountyInfo?: OpenLandCountyInfo;
+        };
+        if (typedErr?.code === 'OPENLAND_AUTH_REQUIRED') {
+          throw typedErr;
+        }
+        // Check if OpenLand at least has this county indexed for an informative error message
+        const olInfo = await getOpenLandCountyInfo(jurisdiction.countyFips).catch(() => null);
+        if (olInfo && olErr instanceof Error && olErr.message) {
+          throw new Error(
+            `No public County/State GIS returned parcels for ${jurisdictionLabel}, and OpenLand Parcel Observatory failed: ${olErr.message}`
+          );
+        }
+      }
+    }
+
     throw new Error(
-      `No public Tax/GIS parcel service returned parcels for ${jurisdictionLabel}. You can paste a custom county ArcGIS REST FeatureServer/MapServer URL in the Parcels panel.`
+      `No public Tax/GIS parcel service or OpenLand dataset returned parcels for ${jurisdictionLabel}. You can paste a custom county ArcGIS REST FeatureServer/MapServer URL in the Parcels panel.`
     );
   }
 

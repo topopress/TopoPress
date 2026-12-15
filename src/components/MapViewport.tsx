@@ -1390,7 +1390,14 @@ export function MapViewport({
     const placedLabels: Array<{ x: number; y: number }> = [];
     const showCentroidLabels = parcelConfig.showLabels && mapZoom >= 16;
 
-    for (const parcel of parcels) {
+    // Render larger tracts first so smaller enclave parcels sit on top and remain clickable
+    const orderedParcels = [...parcels].sort((a, b) => {
+      const aAc = typeof a.properties.acreage === 'number' ? a.properties.acreage : 0;
+      const bAc = typeof b.properties.acreage === 'number' ? b.properties.acreage : 0;
+      return bAc - aAc;
+    });
+
+    for (const parcel of orderedParcels) {
       const uid = parcel.properties.parcelUid;
       const isSelected = selectedParcelIds.has(uid);
       const isActive = activeParcelId === uid;
@@ -1401,6 +1408,7 @@ export function MapViewport({
           weight: isSelected ? 2.8 : isActive ? 2.3 : 1.35,
           opacity: isSelected || isActive ? 1 : parcelConfig.opacity,
           fillColor: isSelected ? '#f59e0b' : isActive ? '#0f172a' : parcelConfig.color,
+          fillRule: 'nonzero',
           fillOpacity: isSelected
             ? 0.28
             : isActive

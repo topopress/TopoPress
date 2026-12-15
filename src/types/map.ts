@@ -309,8 +309,23 @@ export interface TileExportConfig {
   bakeRasters: boolean;
 }
 
-export type ParcelSourceScope = 'county' | 'state' | 'custom';
-export type ParcelSourcePreference = 'auto' | 'state' | 'custom';
+export type ParcelSourceScope = 'county' | 'state' | 'openland' | 'custom';
+export type ParcelSourcePreference = 'auto' | 'state' | 'openland' | 'custom';
+
+export interface OpenLandAuthStatus {
+  configuredViaEnv: boolean;
+  connected: boolean;
+  via: 'env' | 'session' | 'none';
+  emailHint?: string;
+}
+
+export interface OpenLandCountyHint {
+  geoid: string;
+  countyName: string;
+  stateAbbr: string;
+  parcelCount: number;
+  totalAcres: number | null;
+}
 
 export interface ParcelProperties {
   parcelUid: string;

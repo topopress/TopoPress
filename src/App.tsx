@@ -19,8 +19,11 @@ import type {
   DownloadedTileSet,
   GeoJsonFeature,
   MapToolMode,
+  OpenLandAuthStatus,
+  OpenLandCountyHint,
   ParcelFeature,
   ParcelLayerConfig,
+  ParcelProperties,
   ParcelQueryMeta,
   PrintLayoutConfig,
   RasterOverlay,
@@ -275,6 +278,13 @@ export default function App() {
   const [parcelMultiSelectMode, setParcelMultiSelectMode] = useState(false);
   const [parcelRefreshNonce, setParcelRefreshNonce] = useState(0);
   const parcelAbortRef = useRef<AbortController | null>(null);
+  const [openlandSessionToken, setOpenlandSessionToken] = useState<string | null>(null);
+  const [openlandStatus, setOpenlandStatus] = useState<OpenLandAuthStatus>({
+    configuredViaEnv: false,
+    connected: false,
+    via: 'none',
+  });
+  const [openlandAuthPrompt, setOpenlandAuthPrompt] = useState<OpenLandCountyHint | null>(null);
 
   const selectedParcelIds = useMemo(
     () => new Set(selectedParcelMap.keys()),
@@ -330,6 +340,15 @@ export default function App() {
       .then((items: Omit<RasterOverlay, 'visible' | 'opacity'>[]) => {
         if (Array.isArray(items) && items.length > 0) {
           setRasterOverlays(items.map((item) => ({ ...item, visible: true, opacity: 1 })));
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/parcels/openland/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((status: OpenLandAuthStatus | null) => {
+        if (status && typeof status.connected === 'boolean') {
+          setOpenlandStatus(status);
         }
       })
       .catch(() => {});
@@ -1346,9 +1365,13 @@ export default function App() {
       setParcelError(null);
 
       try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (openlandSessionToken) {
+          headers['X-OpenLand-Session'] = openlandSessionToken;
+        }
         const res = await fetch('/api/parcels/query', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           signal: controller.signal,
           body: JSON.stringify({
             north: viewportInfo.bounds.north,
@@ -1362,12 +1385,19 @@ export default function App() {
 
         const payload = (await res.json().catch(() => ({}))) as {
           error?: string;
+          openlandAuthRequired?: boolean;
+          openlandCountyInfo?: OpenLandCountyHint | null;
           geojson?: { type?: string; features?: ParcelFeature[] };
           features?: ParcelFeature[];
           meta?: ParcelQueryMeta;
         };
 
         if (!res.ok) {
+          if (payload.openlandAuthRequired) {
+            setOpenlandAuthPrompt(payload.openlandCountyInfo ?? null);
+          } else {
+            setOpenlandAuthPrompt(null);
+          }
           throw new Error(payload.error || 'Failed to load parcel data for this area.');
         }
 
@@ -1376,6 +1406,7 @@ export default function App() {
           : Array.isArray(payload.features)
           ? payload.features
           : [];
+        setOpenlandAuthPrompt(null);
         setParcels(loaded);
         setParcelMeta(payload.meta ?? null);
       } catch (err) {
@@ -1402,7 +1433,115 @@ export default function App() {
     viewportInfo.bounds.west,
     viewportInfo.zoom,
     parcelRefreshNonce,
+    openlandSessionToken,
   ]);
+
+  const handleOpenLandLogin = useCallback(
+    async (email: string, password: string): Promise<void> => {
+      const res = await fetch('/api/parcels/openland/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        sessionToken?: string;
+        status?: OpenLandAuthStatus;
+      };
+      if (!res.ok || !payload.sessionToken) {
+        throw new Error(payload.error || 'OpenLand sign-in failed.');
+      }
+      setOpenlandSessionToken(payload.sessionToken);
+      if (payload.status) {
+        setOpenlandStatus(payload.status);
+      }
+      setOpenlandAuthPrompt(null);
+      setParcelError(null);
+      setParcelRefreshNonce((n) => n + 1);
+      notify('Connected to OpenLand Parcel Observatory.', 'success');
+    },
+    [notify]
+  );
+
+  const handleOpenLandLogout = useCallback(async () => {
+    const headers: Record<string, string> = {};
+    if (openlandSessionToken) {
+      headers['X-OpenLand-Session'] = openlandSessionToken;
+    }
+    const res = await fetch('/api/parcels/openland/logout', {
+      method: 'POST',
+      headers,
+    }).catch(() => null);
+    const payload = (await res?.json().catch(() => ({}))) as { status?: OpenLandAuthStatus };
+    setOpenlandSessionToken(null);
+    setOpenlandStatus(
+      payload?.status ?? { configuredViaEnv: false, connected: false, via: 'none' }
+    );
+    notify('Signed out of OpenLand Parcel Observatory.', 'info');
+  }, [openlandSessionToken, notify]);
+
+  const enrichOpenLandParcelIfNeeded = useCallback(
+    async (parcel: ParcelFeature) => {
+      const raw = parcel.properties.rawAttributes;
+      if (
+        parcel.properties.sourceScope !== 'openland' ||
+        raw?.openland_details_loaded !== false
+      ) {
+        return;
+      }
+      const olParcelId = typeof raw.openland_parcel_id === 'string' ? raw.openland_parcel_id : '';
+      const olStateFips =
+        typeof raw.openland_state_fips === 'string' ? raw.openland_state_fips : '';
+      if (!olParcelId || !olStateFips) return;
+
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (openlandSessionToken) {
+          headers['X-OpenLand-Session'] = openlandSessionToken;
+        }
+        const res = await fetch('/api/parcels/openland/detail', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            parcelId: olParcelId,
+            stateFips: olStateFips,
+            countyName: parcelMeta?.countyName,
+            countyFips: parcelMeta?.countyFips,
+            stateCode: parcelMeta?.stateCode,
+            stateName: parcelMeta?.stateName,
+            sourceName: parcel.properties.dataSource,
+            geometry: parcel.geometry,
+          }),
+        });
+        if (!res.ok) return;
+        const payload = (await res.json()) as { properties?: ParcelProperties };
+        if (!payload?.properties) return;
+
+        const enriched: ParcelFeature = {
+          ...parcel,
+          properties: {
+            ...payload.properties,
+            parcelUid: parcel.properties.parcelUid,
+          },
+        };
+        setParcels((prev) =>
+          prev.map((p) => (p.properties.parcelUid === parcel.properties.parcelUid ? enriched : p))
+        );
+        setActiveParcel((curr) =>
+          curr?.properties.parcelUid === parcel.properties.parcelUid ? enriched : curr
+        );
+        setSelectedParcelMap((prev) => {
+          if (!prev.has(parcel.properties.parcelUid)) return prev;
+          const next = new Map(prev);
+          next.set(parcel.properties.parcelUid, enriched);
+          return next;
+        });
+      } catch {
+        // Non-fatal: parcel geometry and tile properties remain visible
+      }
+    },
+    [openlandSessionToken, parcelMeta]
+  );
 
   const handleToggleParcelSelection = useCallback((parcel: ParcelFeature) => {
     const uid = parcel.properties.parcelUid;
@@ -1420,6 +1559,7 @@ export default function App() {
   const handleClickParcel = useCallback(
     (parcel: ParcelFeature, toggleSelection: boolean) => {
       setActiveParcel(parcel);
+      void enrichOpenLandParcelIfNeeded(parcel);
       if (toggleSelection) {
         handleToggleParcelSelection(parcel);
       }
@@ -1428,7 +1568,7 @@ export default function App() {
         setSidebarOpen(true);
       }
     },
-    [activeTab, handleToggleParcelSelection]
+    [activeTab, handleToggleParcelSelection, enrichOpenLandParcelIfNeeded]
   );
 
   const handleBoxSelectParcels = useCallback(
@@ -1720,7 +1860,10 @@ export default function App() {
                   selectedParcelIds={selectedParcelIds}
                   selectedParcels={selectedParcelsList}
                   activeParcel={activeParcel}
-                  onSelectActiveParcel={(parcel) => setActiveParcel(parcel)}
+                  onSelectActiveParcel={(parcel) => {
+                    setActiveParcel(parcel);
+                    void enrichOpenLandParcelIfNeeded(parcel);
+                  }}
                   onToggleParcelSelection={handleToggleParcelSelection}
                   onSelectAllLoaded={handleSelectAllLoadedParcels}
                   onClearSelection={() => setSelectedParcelMap(new Map())}
@@ -1737,6 +1880,10 @@ export default function App() {
                   onDownloadKml={handleDownloadParcelsKml}
                   onDownloadDxf={handleOpenParcelsDxf}
                   onSaveAsVectorLayer={handleSaveParcelsAsVectorLayer}
+                  openlandStatus={openlandStatus}
+                  openlandAuthPrompt={openlandAuthPrompt}
+                  onOpenLandLogin={handleOpenLandLogin}
+                  onOpenLandLogout={handleOpenLandLogout}
                 />
               )}
 

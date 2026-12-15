@@ -28,7 +28,17 @@ import {
   startMbtilesJob,
 } from './server/mbtilesJobs.ts';
 import { getAllNadCoordinateSystems } from './server/nadCrs.ts';
-import { queryParcelsForBounds, type ParcelSourcePreference } from './server/parcels.ts';
+import {
+  getOpenLandAuthStatus,
+  loginOpenLandUser,
+  logoutOpenLandUser,
+  type OpenLandCountyInfo,
+} from './server/openland.ts';
+import {
+  fetchNormalizedOpenLandParcelDetail,
+  queryParcelsForBounds,
+  type ParcelSourcePreference,
+} from './server/parcels.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -461,19 +471,92 @@ app.post('/api/elevation/contours', async (req, res) => {
   }
 });
 
-// Land Parcel Tax/GIS query endpoint (Locality/County GIS first -> State GIS fallback)
+// OpenLand Parcel Observatory session status, sign-in, sign-out, and on-demand parcel detail
+app.get('/api/parcels/openland/status', (req, res) => {
+  const sessionToken = req.header('x-openland-session') || null;
+  res.json(getOpenLandAuthStatus(sessionToken));
+});
+
+app.post('/api/parcels/openland/login', async (req, res) => {
+  const body = req.body ?? {};
+  const email = typeof body.email === 'string' ? body.email : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  try {
+    const result = await loginOpenLandUser(email, password);
+    res.json({
+      ok: true,
+      sessionToken: result.sessionToken,
+      emailHint: result.emailHint,
+      status: getOpenLandAuthStatus(result.sessionToken),
+    });
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'OpenLand sign-in failed.',
+    });
+  }
+});
+
+app.post('/api/parcels/openland/logout', (req, res) => {
+  const sessionToken = req.header('x-openland-session') || null;
+  logoutOpenLandUser(sessionToken);
+  res.json({ ok: true, status: getOpenLandAuthStatus(null) });
+});
+
+app.post('/api/parcels/openland/detail', async (req, res) => {
+  const body = req.body ?? {};
+  const parcelId = typeof body.parcelId === 'string' ? body.parcelId.trim() : '';
+  const stateFips = typeof body.stateFips === 'string' ? body.stateFips.trim() : '';
+  const geometry = body.geometry;
+  if (
+    !parcelId ||
+    !stateFips ||
+    !geometry ||
+    (geometry.type !== 'Polygon' && geometry.type !== 'MultiPolygon') ||
+    !Array.isArray(geometry.coordinates)
+  ) {
+    res.status(400).json({ error: 'Invalid OpenLand parcel detail request.' });
+    return;
+  }
+
+  const sessionToken = req.header('x-openland-session') || null;
+  try {
+    const properties = await fetchNormalizedOpenLandParcelDetail({
+      parcelId,
+      stateFips,
+      countyName: typeof body.countyName === 'string' ? body.countyName : undefined,
+      countyFips: typeof body.countyFips === 'string' ? body.countyFips : undefined,
+      stateCode: typeof body.stateCode === 'string' ? body.stateCode : undefined,
+      stateName: typeof body.stateName === 'string' ? body.stateName : undefined,
+      sourceName: typeof body.sourceName === 'string' ? body.sourceName : undefined,
+      geometry,
+      sessionToken,
+    });
+    if (!properties) {
+      res.status(404).json({ error: 'OpenLand parcel record not found.' });
+      return;
+    }
+    res.json({ properties });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Failed to load OpenLand parcel record.',
+    });
+  }
+});
+
+// Land Parcel Tax/GIS query endpoint (Locality/County GIS -> State GIS -> OpenLand Parcel Observatory fallback)
 app.post('/api/parcels/query', async (req, res) => {
   const body = req.body ?? {};
   const north = Number(body.north);
   const south = Number(body.south);
   const east = Number(body.east);
   const west = Number(body.west);
-  const allowedPrefs: ParcelSourcePreference[] = ['auto', 'state', 'custom'];
+  const allowedPrefs: ParcelSourcePreference[] = ['auto', 'state', 'openland', 'custom'];
   const sourcePreference: ParcelSourcePreference = allowedPrefs.includes(body.sourcePreference)
     ? body.sourcePreference
     : 'auto';
   const customServiceUrl =
     typeof body.customServiceUrl === 'string' ? body.customServiceUrl.trim().slice(0, 600) : '';
+  const openlandSessionToken = req.header('x-openland-session') || undefined;
 
   if (
     !Number.isFinite(north) ||
@@ -511,10 +594,23 @@ app.post('/api/parcels/query', async (req, res) => {
       west,
       sourcePreference,
       customServiceUrl: sourcePreference === 'custom' ? customServiceUrl : undefined,
+      openlandSessionToken,
     });
     res.json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Failed to load parcel records from GIS.';
+    const typed = err as Error & {
+      code?: string;
+      openlandCountyInfo?: OpenLandCountyInfo;
+    };
+    const msg = typed instanceof Error ? typed.message : 'Failed to load parcel records from GIS.';
+    if (typed?.code === 'OPENLAND_AUTH_REQUIRED') {
+      res.status(401).json({
+        error: msg,
+        openlandAuthRequired: true,
+        openlandCountyInfo: typed.openlandCountyInfo ?? null,
+      });
+      return;
+    }
     const isClientError =
       msg.includes('Invalid GIS') ||
       msg.includes('must use HTTPS') ||

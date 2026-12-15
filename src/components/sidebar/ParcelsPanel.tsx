@@ -11,6 +11,8 @@ import {
   EyeOff,
   Landmark,
   Loader2,
+  Lock,
+  LogOut,
   MousePointerClick,
   RefreshCw,
   Search,
@@ -23,6 +25,8 @@ import { useMemo, useState } from 'react';
 import type {
   BoundingBox,
   MapToolMode,
+  OpenLandAuthStatus,
+  OpenLandCountyHint,
   ParcelFeature,
   ParcelLayerConfig,
   ParcelQueryMeta,
@@ -57,6 +61,10 @@ interface ParcelsPanelProps {
   onDownloadKml: (features: ParcelFeature[], baseName: string) => void;
   onDownloadDxf: (features: ParcelFeature[], baseName: string) => void;
   onSaveAsVectorLayer: (features: ParcelFeature[], baseName: string) => void;
+  openlandStatus: OpenLandAuthStatus;
+  openlandAuthPrompt: OpenLandCountyHint | null;
+  onOpenLandLogin: (email: string, password: string) => Promise<void>;
+  onOpenLandLogout: () => Promise<void>;
 }
 
 function formatCurrency(val: number | null): string | null {
@@ -110,11 +118,34 @@ export function ParcelsPanel({
   onDownloadKml,
   onDownloadDxf,
   onSaveAsVectorLayer,
+  openlandStatus,
+  openlandAuthPrompt,
+  onOpenLandLogin,
+  onOpenLandLogout,
 }: ParcelsPanelProps) {
   const [searchText, setSearchText] = useState('');
   const [showAllAttrs, setShowAllAttrs] = useState(false);
   const [showSourceOptions, setShowSourceOptions] = useState(false);
   const [customUrlDraft, setCustomUrlDraft] = useState(config.customServiceUrl);
+  const [olEmail, setOlEmail] = useState('');
+  const [olPassword, setOlPassword] = useState('');
+  const [olBusy, setOlBusy] = useState(false);
+  const [olError, setOlError] = useState<string | null>(null);
+
+  const handleSubmitOpenLandLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!olEmail.trim() || !olPassword) return;
+    setOlBusy(true);
+    setOlError(null);
+    try {
+      await onOpenLandLogin(olEmail.trim(), olPassword);
+      setOlPassword('');
+    } catch (err) {
+      setOlError(err instanceof Error ? err.message : 'OpenLand sign-in failed.');
+    } finally {
+      setOlBusy(false);
+    }
+  };
 
   const isBoxSelecting = toolMode === 'select-parcels';
 
@@ -201,7 +232,7 @@ export function ParcelsPanel({
         </div>
 
         <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-          Automatically queries the local County/Locality Tax GIS for the current map view and falls back to State GIS data when county services are unavailable.
+          Automatically queries the local County/Locality Tax GIS first, falls back to State GIS, and uses OpenLand Parcel Observatory when public GIS is unavailable.
         </p>
 
         {config.enabled && (
@@ -286,6 +317,8 @@ export function ParcelsPanel({
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
                     : meta.sourceScope === 'state'
                     ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                    : meta.sourceScope === 'openland'
+                    ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300'
                     : 'bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300'
                 }`}
               >
@@ -293,6 +326,8 @@ export function ParcelsPanel({
                   ? 'County / Locality GIS'
                   : meta.sourceScope === 'state'
                   ? 'State GIS Fallback'
+                  : meta.sourceScope === 'openland'
+                  ? 'OpenLand Observatory'
                   : 'Custom GIS'}
               </span>
             </div>
@@ -315,26 +350,29 @@ export function ParcelsPanel({
               ? mapZoom < 14
                 ? 'Zoom to level 14 or closer to query local Tax/GIS parcels.'
                 : isLoading
-                ? 'Resolving county & state Tax/GIS services…'
+                ? 'Resolving county, state, & OpenLand parcel services…'
                 : 'Pan or zoom to load parcels for the visible area.'
               : 'Turn the Land Parcel layer on above (or in Layers) to query county and state parcel boundaries.'}
           </div>
         )}
 
         {showSourceOptions && (
-          <div className="p-2.5 bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2">
-            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
-              Lookup Strategy
-            </label>
-            <select
-              value={config.sourcePreference}
-              onChange={(e) => handleSourcePrefChange(e.target.value as ParcelSourcePreference)}
-              className="w-full px-2 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-            >
-              <option value="auto">Auto: County / Locality GIS → State Fallback</option>
-              <option value="state">Statewide GIS Only</option>
-              <option value="custom">Custom ArcGIS REST Parcel Layer URL</option>
-            </select>
+          <div className="p-2.5 bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2.5">
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                Lookup Strategy
+              </label>
+              <select
+                value={config.sourcePreference}
+                onChange={(e) => handleSourcePrefChange(e.target.value as ParcelSourcePreference)}
+                className="w-full px-2 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              >
+                <option value="auto">Auto: County GIS → State → OpenLand</option>
+                <option value="state">Statewide GIS → OpenLand Fallback</option>
+                <option value="openland">OpenLand Parcel Observatory (County)</option>
+                <option value="custom">Custom ArcGIS REST Parcel Layer URL</option>
+              </select>
+            </div>
 
             {config.sourcePreference === 'custom' && (
               <div className="space-y-1.5 pt-1">
@@ -358,6 +396,87 @@ export function ParcelsPanel({
                 </button>
               </div>
             )}
+
+            {/* OpenLand Parcel Observatory Connection Status / Sign-In */}
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-700/80 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                  <Lock className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
+                  OpenLand Parcel Observatory
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-semibold rounded ${
+                    openlandStatus.connected
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                  }`}
+                >
+                  {openlandStatus.connected ? 'Connected' : 'Sign-In Required'}
+                </span>
+              </div>
+
+              {openlandStatus.connected ? (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="truncate">
+                    {openlandStatus.via === 'env'
+                      ? `Server account (${openlandStatus.emailHint || 'configured'})`
+                      : `Signed in (${openlandStatus.emailHint || 'session'})`}
+                  </span>
+                  {openlandStatus.via === 'session' && (
+                    <button
+                      type="button"
+                      onClick={() => void onOpenLandLogout()}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-700 rounded cursor-pointer shrink-0"
+                    >
+                      <LogOut className="w-3 h-3" />
+                      Sign Out
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <form onSubmit={handleSubmitOpenLandLogin} className="space-y-1.5">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                    Sign in with your{' '}
+                    <a
+                      href="https://openlandtool.org"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-blue-700 dark:text-blue-400 underline"
+                    >
+                      openlandtool.org
+                    </a>{' '}
+                    account to unlock nationwide county parcel fallback.
+                  </p>
+                  <input
+                    type="email"
+                    autoComplete="username"
+                    value={olEmail}
+                    onChange={(e) => setOlEmail(e.target.value)}
+                    placeholder="OpenLand email"
+                    className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                  />
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={olPassword}
+                    onChange={(e) => setOlPassword(e.target.value)}
+                    placeholder="Password"
+                    className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                  />
+                  {olError && (
+                    <div className="text-[11px] text-rose-700 dark:text-rose-300">{olError}</div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={olBusy || !olEmail.trim() || !olPassword}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-indigo-700 hover:bg-indigo-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 rounded cursor-pointer"
+                  >
+                    {olBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Lock className="w-3.5 h-3.5" />}
+                    {olBusy ? 'Connecting…' : 'Sign In to OpenLand'}
+                  </button>
+                </form>
+              )}
+            </div>
           </div>
         )}
 
@@ -381,14 +500,73 @@ export function ParcelsPanel({
         {config.enabled && isLoading && (
           <div className="flex items-center gap-2 px-2.5 py-2 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md text-xs text-slate-700 dark:text-slate-200">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700 dark:text-blue-400 shrink-0" />
-            <span>Querying county/state Tax GIS parcels…</span>
+            <span>Querying county, state, &amp; OpenLand parcels…</span>
           </div>
         )}
 
         {config.enabled && errorMsg && !isLoading && (
-          <div className="flex items-start gap-2 px-2.5 py-2 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded-md text-[11px] text-rose-800 dark:text-rose-200">
-            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-            <span>{errorMsg}</span>
+          <div className="space-y-2">
+            <div className="flex items-start gap-2 px-2.5 py-2 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/80 rounded-md text-[11px] text-rose-800 dark:text-rose-200">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+
+            {/* Inline OpenLand Fallback Sign-In Card when OpenLand has this county indexed */}
+            {openlandAuthPrompt && !openlandStatus.connected && !showSourceOptions && (
+              <form
+                onSubmit={handleSubmitOpenLandLogin}
+                className="p-2.5 bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/80 rounded-md space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-950 dark:text-indigo-200">
+                    <Lock className="w-3 h-3 text-indigo-600 dark:text-indigo-400" />
+                    Load {openlandAuthPrompt.countyName} County, {openlandAuthPrompt.stateAbbr}
+                  </span>
+                  <span className="text-[10px] font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
+                    {openlandAuthPrompt.parcelCount.toLocaleString()} parcels
+                  </span>
+                </div>
+                <p className="text-[11px] text-indigo-900/90 dark:text-indigo-200/90 leading-snug">
+                  OpenLand Parcel Observatory requires an{' '}
+                  <a
+                    href="https://openlandtool.org"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline font-medium"
+                  >
+                    openlandtool.org
+                  </a>{' '}
+                  account to serve county parcel tiles. Sign in below (session-only):
+                </p>
+                <input
+                  type="email"
+                  autoComplete="username"
+                  value={olEmail}
+                  onChange={(e) => setOlEmail(e.target.value)}
+                  placeholder="OpenLand email"
+                  className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-indigo-200 dark:border-indigo-700 rounded focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                />
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={olPassword}
+                  onChange={(e) => setOlPassword(e.target.value)}
+                  placeholder="Password"
+                  className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-indigo-200 dark:border-indigo-700 rounded focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                />
+                {olError && (
+                  <div className="text-[11px] text-rose-700 dark:text-rose-300">{olError}</div>
+                )}
+                <button
+                  type="submit"
+                  disabled={olBusy || !olEmail.trim() || !olPassword}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white bg-indigo-700 hover:bg-indigo-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 rounded cursor-pointer"
+                >
+                  {olBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Lock className="w-3.5 h-3.5" />}
+                  {olBusy ? 'Signing In…' : 'Sign In & Load County Parcels'}
+                </button>
+              </form>
+            )}
           </div>
         )}
       </section>
