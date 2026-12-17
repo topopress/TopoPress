@@ -7,6 +7,7 @@ export interface DeedLabelSegmentInput {
   index: number;
   lineName: string;
   platLabel: string;
+  color?: string;
   p1: Point2D;
   p2: Point2D;
 }
@@ -439,7 +440,7 @@ export function computeDeedPlatLabelLayout(
       placedObbs.push(obb);
       callLabels.push({
         tractId: cand.tract.tractId,
-        color: cand.tract.color,
+        color: cand.seg.color ?? cand.tract.color,
         segmentIndex: cand.seg.index,
         lineName: cand.seg.lineName,
         text: cand.seg.platLabel,
@@ -481,7 +482,7 @@ export function computeDeedPlatLabelLayout(
         placedObbs.push(obb);
         callLabels.push({
           tractId: cand.tract.tractId,
-          color: cand.tract.color,
+          color: cand.seg.color ?? cand.tract.color,
           segmentIndex: cand.seg.index,
           lineName: cand.seg.lineName,
           text: cand.seg.platLabel,
@@ -681,7 +682,7 @@ export function computeDeedPlatLabelLayout(
 
       callLabels.push({
         tractId: cand.tract.tractId,
-        color: cand.tract.color,
+        color: cand.seg.color ?? cand.tract.color,
         segmentIndex: cand.seg.index,
         lineName: cand.seg.lineName,
         text: cand.seg.platLabel,

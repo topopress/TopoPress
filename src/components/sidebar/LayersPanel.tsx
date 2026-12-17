@@ -1,4 +1,6 @@
 import {
+  ChevronDown,
+  ChevronRight,
   Crosshair,
   Download,
   Eye,
@@ -12,7 +14,10 @@ import {
   Package,
   Pentagon,
   Plus,
+  RotateCcw,
+  Search,
   Spline,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
@@ -29,6 +34,19 @@ import type {
 import { computeGeoJsonBounds, formatBytes } from '../../utils/geo';
 import { geoJsonToKml } from '../../utils/vectorParsers';
 import { triggerFileDownload } from '../../utils/exporters';
+import {
+  getEffectiveFeatureColor,
+  getEffectiveFeatureOpacity,
+  getEffectiveFeatureWeight,
+  getFeatureBounds,
+  getFeatureDisplayTitle,
+  getFeatureGeometryKind,
+  getFeatureStyleOverride,
+  hasFeatureStyleOverride,
+  isFeatureLabelEnabled,
+  isFeatureVisible,
+  type VectorFeatureStylePatch,
+} from '../../utils/vectorFeatureStyles';
 
 interface LayersPanelProps {
   baseSources: BaseLayerSource[];
@@ -56,6 +74,11 @@ interface LayersPanelProps {
   onUpdateVectorStyle: (
     id: string,
     patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'showLabels'>>
+  ) => void;
+  onUpdateVectorFeatureStyle: (
+    layerId: string,
+    featureIndex: number,
+    patch: VectorFeatureStylePatch | null
   ) => void;
   onDeleteVectorLayer: (id: string) => void;
   onExportVectorDxf: (layer: VectorLayer) => void;
@@ -94,6 +117,7 @@ export function LayersPanel({
   onImportVectorFile,
   onToggleVectorVisible,
   onUpdateVectorStyle,
+  onUpdateVectorFeatureStyle,
   onDeleteVectorLayer,
   onExportVectorDxf,
   parcelConfig,
@@ -109,6 +133,9 @@ export function LayersPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const geotiffInputRef = useRef<HTMLInputElement | null>(null);
   const [expandedVectorId, setExpandedVectorId] = useState<string | null>(null);
+  const [expandedFeatureKey, setExpandedFeatureKey] = useState<string | null>(null);
+  const [featureSearchByLayer, setFeatureSearchByLayer] = useState<Record<string, string>>({});
+  const [showAllFeaturesByLayer, setShowAllFeaturesByLayer] = useState<Record<string, boolean>>({});
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -632,12 +659,25 @@ export function LayersPanel({
                   className="p-2.5 bg-slate-50/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-md space-y-2"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2 min-w-0">
+                    <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedVectorId(isExpanded ? null : layer.id)}
+                        aria-label={isExpanded ? 'Collapse vector layer group' : 'Expand vector layer group'}
+                        title={isExpanded ? 'Collapse group' : 'Expand group & edit individual items'}
+                        className="mt-0.5 p-1 text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded transition-colors cursor-pointer shrink-0"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={() => onToggleVectorVisible(layer.id)}
                         aria-label={layer.visible ? 'Hide vector layer' : 'Show vector layer'}
-                        className={`mt-0.5 p-1 rounded transition-colors cursor-pointer ${
+                        className={`mt-0.5 p-1 rounded transition-colors cursor-pointer shrink-0 ${
                           layer.visible
                             ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
                             : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
@@ -694,76 +734,410 @@ export function LayersPanel({
                   </div>
 
                   {isExpanded && (
-                    <div className="pl-7 pt-1 space-y-2 border-t border-slate-200/80 dark:border-slate-700/80">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-[11px] text-slate-600 dark:text-slate-400">Color</label>
-                        <input
-                          type="color"
-                          value={layer.color}
-                          onChange={(e) => onUpdateVectorStyle(layer.id, { color: e.target.value })}
-                          className="w-7 h-5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded cursor-pointer"
-                        />
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Stroke</span>
-                        <input
-                          type="range"
-                          min={0.5}
-                          max={5}
-                          step={0.5}
-                          value={layer.weight}
-                          onChange={(e) =>
-                            onUpdateVectorStyle(layer.id, { weight: Number(e.target.value) })
-                          }
-                          className="flex-1 accent-blue-700 dark:accent-blue-500"
-                        />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
-                          {layer.weight}px
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Opacity</span>
-                        <input
-                          type="range"
-                          min={0.1}
-                          max={1}
-                          step={0.05}
-                          value={layer.opacity}
-                          onChange={(e) =>
-                            onUpdateVectorStyle(layer.id, { opacity: Number(e.target.value) })
-                          }
-                          className="flex-1 accent-blue-700 dark:accent-blue-500"
-                        />
-                        <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
-                          {Math.round(layer.opacity * 100)}%
-                        </span>
-                      </div>
-                      {layer.kind === 'contours' && (
-                        <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                    <div className="pl-2 pt-2 space-y-2.5 border-t border-slate-200/80 dark:border-slate-700/80">
+                      {/* Group-level style controls */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] text-slate-600 dark:text-slate-400">
+                            Group Color
+                          </label>
                           <input
-                            type="checkbox"
-                            checked={layer.showLabels !== false}
-                            onChange={(e) =>
-                              onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
-                            }
-                            className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            type="color"
+                            value={layer.color}
+                            onChange={(e) => onUpdateVectorStyle(layer.id, { color: e.target.value })}
+                            className="w-7 h-5 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded cursor-pointer"
                           />
-                          <span>Show index elevation labels</span>
-                        </label>
-                      )}
-                      {layer.kind === 'parcels' && (
-                        <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Stroke</span>
                           <input
-                            type="checkbox"
-                            checked={layer.showLabels !== false}
+                            type="range"
+                            min={0.5}
+                            max={5}
+                            step={0.5}
+                            value={layer.weight}
                             onChange={(e) =>
-                              onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                              onUpdateVectorStyle(layer.id, { weight: Number(e.target.value) })
                             }
-                            className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            className="flex-1 accent-blue-700 dark:accent-blue-500"
                           />
-                          <span>Show owner &amp; acreage labels</span>
-                        </label>
-                      )}
+                          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
+                            {layer.weight}px
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] text-slate-600 dark:text-slate-400 w-12">Opacity</span>
+                          <input
+                            type="range"
+                            min={0.1}
+                            max={1}
+                            step={0.05}
+                            value={layer.opacity}
+                            onChange={(e) =>
+                              onUpdateVectorStyle(layer.id, { opacity: Number(e.target.value) })
+                            }
+                            className="flex-1 accent-blue-700 dark:accent-blue-500"
+                          />
+                          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
+                            {Math.round(layer.opacity * 100)}%
+                          </span>
+                        </div>
+                        {layer.kind === 'contours' && (
+                          <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={layer.showLabels !== false}
+                              onChange={(e) =>
+                                onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                              }
+                              className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            />
+                            <span>Show index elevation labels</span>
+                          </label>
+                        )}
+                        {layer.kind === 'parcels' && (
+                          <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={layer.showLabels !== false}
+                              onChange={(e) =>
+                                onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                              }
+                              className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            />
+                            <span>Show owner &amp; acreage labels</span>
+                          </label>
+                        )}
+                        {(layer.kind === 'drawn' || layer.kind === 'imported') && (
+                          <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={layer.showLabels === true}
+                              onChange={(e) =>
+                                onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                              }
+                              className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            />
+                            <span>Show feature labels for group</span>
+                          </label>
+                        )}
+                        {layer.kind === 'deed' && (
+                          <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={layer.showLabels !== false}
+                              onChange={(e) =>
+                                onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                              }
+                              className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                            />
+                            <span>Show plat call &amp; tract labels</span>
+                          </label>
+                        )}
+                      </div>
+
+                      {/* Expandable Per-Item Feature List (Lines, Polygons, Points) */}
+                      {layer.geojson.features.length > 0 && (() => {
+                        const searchVal = (featureSearchByLayer[layer.id] || '').trim().toLowerCase();
+                        const indexedFeatures = layer.geojson.features.map((feat, idx) => ({
+                          feat,
+                          idx,
+                          title: getFeatureDisplayTitle(layer, feat, idx),
+                          geomKind: getFeatureGeometryKind(feat),
+                        }));
+                        const filteredFeatures = searchVal
+                          ? indexedFeatures.filter((item) =>
+                              item.title.toLowerCase().includes(searchVal)
+                            )
+                          : indexedFeatures;
+                        const showAll = Boolean(showAllFeaturesByLayer[layer.id]);
+                        const maxInitial = 60;
+                        const displayedFeatures = showAll
+                          ? filteredFeatures
+                          : filteredFeatures.slice(0, maxInitial);
+
+                        return (
+                          <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700/80 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                Items in Group ({layer.geojson.features.length})
+                              </span>
+                              <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                                Color · Label · Style
+                              </span>
+                            </div>
+
+                            {layer.geojson.features.length > 8 && (
+                              <div className="relative">
+                                <Search className="w-3 h-3 text-slate-400 dark:text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                                <input
+                                  type="text"
+                                  value={featureSearchByLayer[layer.id] || ''}
+                                  onChange={(e) =>
+                                    setFeatureSearchByLayer((prev) => ({
+                                      ...prev,
+                                      [layer.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Filter lines or polygons…"
+                                  className="w-full pl-6 pr-2 py-1 text-[11px] bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                />
+                              </div>
+                            )}
+
+                            <div className="max-h-56 overflow-y-auto sidebar-scroll rounded border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/70 divide-y divide-slate-100 dark:divide-slate-800">
+                              {displayedFeatures.length === 0 ? (
+                                <div className="px-2.5 py-2 text-[11px] text-slate-400 dark:text-slate-500 text-center">
+                                  No matching items
+                                </div>
+                              ) : (
+                                displayedFeatures.map(({ feat, idx, title, geomKind }) => {
+                                  const fKey = `${layer.id}:${idx}`;
+                                  const fExpanded = expandedFeatureKey === fKey;
+                                  const fVisible = isFeatureVisible(feat);
+                                  const fColor = getEffectiveFeatureColor(layer, feat);
+                                  const fWeight = getEffectiveFeatureWeight(layer, feat);
+                                  const fOpacity = getEffectiveFeatureOpacity(layer, feat);
+                                  const fShowLabel = isFeatureLabelEnabled(layer, feat);
+                                  const fOverride = getFeatureStyleOverride(feat);
+                                  const fCustomized = hasFeatureStyleOverride(feat);
+                                  const fBounds = getFeatureBounds(feat);
+
+                                  return (
+                                    <div key={fKey} className="text-xs">
+                                      <div className="flex items-center gap-1 px-1.5 py-1.5 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors">
+                                        {/* Per-item Visibility */}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateVectorFeatureStyle(layer.id, idx, {
+                                              visible: !fVisible,
+                                            })
+                                          }
+                                          title={fVisible ? 'Hide item' : 'Show item'}
+                                          aria-label={fVisible ? `Hide ${title}` : `Show ${title}`}
+                                          className={`p-0.5 rounded cursor-pointer shrink-0 ${
+                                            fVisible
+                                              ? 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                                              : 'text-slate-300 dark:text-slate-600'
+                                          }`}
+                                        >
+                                          {fVisible ? (
+                                            <Eye className="w-3 h-3" />
+                                          ) : (
+                                            <EyeOff className="w-3 h-3" />
+                                          )}
+                                        </button>
+
+                                        {/* Quick Per-Item Color Picker */}
+                                        <label
+                                          title="Change item color"
+                                          className="relative w-3.5 h-3.5 rounded-xs border border-black/20 dark:border-white/25 shrink-0 cursor-pointer overflow-hidden"
+                                          style={{ backgroundColor: fColor }}
+                                        >
+                                          <input
+                                            type="color"
+                                            value={fColor}
+                                            onChange={(e) =>
+                                              onUpdateVectorFeatureStyle(layer.id, idx, {
+                                                color: e.target.value,
+                                              })
+                                            }
+                                            aria-label={`Color for ${title}`}
+                                            className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
+                                          />
+                                        </label>
+
+                                        {/* Geometry Icon + Expandable Item Title */}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedFeatureKey(fExpanded ? null : fKey)
+                                          }
+                                          className="min-w-0 flex-1 flex items-center gap-1 text-left cursor-pointer"
+                                          title={`${title} — click to adjust stroke, opacity, or label text`}
+                                        >
+                                          <span className="text-slate-400 dark:text-slate-500 shrink-0">
+                                            {geomKind === 'line' ? (
+                                              <Spline className="w-3 h-3" />
+                                            ) : geomKind === 'point' ? (
+                                              <MapPin className="w-3 h-3" />
+                                            ) : (
+                                              <Pentagon className="w-3 h-3" />
+                                            )}
+                                          </span>
+                                          <span
+                                            className={`text-[11px] truncate ${
+                                              fVisible
+                                                ? 'text-slate-800 dark:text-slate-200'
+                                                : 'text-slate-400 dark:text-slate-500 line-through'
+                                            }`}
+                                          >
+                                            {title}
+                                          </span>
+                                        </button>
+
+                                        {/* One-Click Per-Item Label Toggle */}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateVectorFeatureStyle(layer.id, idx, {
+                                              showLabel: !fShowLabel,
+                                            })
+                                          }
+                                          title={
+                                            fShowLabel
+                                              ? 'Label shown on map & print (click to hide)'
+                                              : 'Label hidden (click to show on map & print)'
+                                          }
+                                          aria-label={
+                                            fShowLabel
+                                              ? `Hide label for ${title}`
+                                              : `Show label for ${title}`
+                                          }
+                                          className={`p-1 rounded transition-colors cursor-pointer shrink-0 ${
+                                            fShowLabel
+                                              ? 'text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/70'
+                                              : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+                                          }`}
+                                        >
+                                          <Tag className="w-3 h-3" />
+                                        </button>
+
+                                        {/* Zoom to Item */}
+                                        {fBounds && (
+                                          <button
+                                            type="button"
+                                            onClick={() => onZoomToBounds(fBounds)}
+                                            title="Zoom to item"
+                                            aria-label={`Zoom to ${title}`}
+                                            className="p-0.5 text-slate-400 dark:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 rounded cursor-pointer shrink-0"
+                                          >
+                                            <Crosshair className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      {/* Expanded Per-Item Controls (Stroke, Opacity, Label Text, Reset) */}
+                                      {fExpanded && (
+                                        <div className="px-2.5 py-2 bg-slate-50/90 dark:bg-slate-950/60 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                                          <div className="space-y-1">
+                                            <label className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                              Display Label Text
+                                            </label>
+                                            <input
+                                              type="text"
+                                              value={fOverride.labelText ?? ''}
+                                              onChange={(e) =>
+                                                onUpdateVectorFeatureStyle(layer.id, idx, {
+                                                  labelText: e.target.value,
+                                                  ...(e.target.value.trim() && !fShowLabel
+                                                    ? { showLabel: true }
+                                                    : {}),
+                                                })
+                                              }
+                                              placeholder={title}
+                                              className="w-full px-2 py-1 text-[11px] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                                            />
+                                          </div>
+
+                                          <div className="flex items-center gap-2">
+                                            <span className="text-[10px] text-slate-500 dark:text-slate-400 w-11">
+                                              Stroke
+                                            </span>
+                                            <input
+                                              type="range"
+                                              min={0.5}
+                                              max={6}
+                                              step={0.5}
+                                              value={fWeight}
+                                              onChange={(e) =>
+                                                onUpdateVectorFeatureStyle(layer.id, idx, {
+                                                  weight: Number(e.target.value),
+                                                })
+                                              }
+                                              className="flex-1 accent-blue-700 dark:accent-blue-500"
+                                            />
+                                            <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
+                                              {fWeight}px
+                                            </span>
+                                          </div>
+
+                                          <div className="flex items-center gap-2">
+                                            <span className="text-[10px] text-slate-500 dark:text-slate-400 w-11">
+                                              Opacity
+                                            </span>
+                                            <input
+                                              type="range"
+                                              min={0.1}
+                                              max={1}
+                                              step={0.05}
+                                              value={fOpacity}
+                                              onChange={(e) =>
+                                                onUpdateVectorFeatureStyle(layer.id, idx, {
+                                                  opacity: Number(e.target.value),
+                                                })
+                                              }
+                                              className="flex-1 accent-blue-700 dark:accent-blue-500"
+                                            />
+                                            <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 w-7 text-right">
+                                              {Math.round(fOpacity * 100)}%
+                                            </span>
+                                          </div>
+
+                                          <div className="flex items-center justify-between pt-0.5">
+                                            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                                              <input
+                                                type="checkbox"
+                                                checked={fShowLabel}
+                                                onChange={(e) =>
+                                                  onUpdateVectorFeatureStyle(layer.id, idx, {
+                                                    showLabel: e.target.checked,
+                                                  })
+                                                }
+                                                className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                                              />
+                                              <span>Show label</span>
+                                            </label>
+                                            {fCustomized && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  onUpdateVectorFeatureStyle(layer.id, idx, null)
+                                                }
+                                                className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 hover:text-blue-700 dark:text-slate-400 dark:hover:text-blue-400 cursor-pointer"
+                                              >
+                                                <RotateCcw className="w-2.5 h-2.5" />
+                                                Reset item
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+
+                            {filteredFeatures.length > maxInitial && !showAll && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setShowAllFeaturesByLayer((prev) => ({
+                                    ...prev,
+                                    [layer.id]: true,
+                                  }))
+                                }
+                                className="w-full py-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                              >
+                                Show all {filteredFeatures.length} items
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
+
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         <button
                           type="button"

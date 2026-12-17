@@ -15,6 +15,12 @@ interface PrintCrsModalProps {
   frameBounds: BoundingBox;
   onSelect: (crs: PrintCrsSelection) => void;
   onClose: () => void;
+  onChangeUnitSystem?: (unitSystem: PrintUnitSystem) => void;
+  title?: string;
+  recommendedHeading?: string;
+  footerHint?: string;
+  applyLabel?: string;
+  unitLabelPrefix?: string;
 }
 
 export function PrintCrsModal({
@@ -24,6 +30,12 @@ export function PrintCrsModal({
   frameBounds,
   onSelect,
   onClose,
+  onChangeUnitSystem,
+  title = 'Print Map Coordinate System & Border Ticks',
+  recommendedHeading = 'Recommended NAD83 & NAD27 Zones for Print Frame',
+  footerHint = 'Map neatline tick marks & grid lines will render in the selected projection.',
+  applyLabel = 'Apply Projection',
+  unitLabelPrefix = 'Border units',
 }: PrintCrsModalProps) {
   const [catalog, setCatalog] = useState<NadCrsEntry[]>(getCachedNadCatalog() ?? []);
   const [loading, setLoading] = useState(!getCachedNadCatalog());
@@ -163,21 +175,41 @@ export function PrintCrsModal({
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
           <div className="min-w-0">
             <h2 id="print-crs-heading" className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Print Map Coordinate System &amp; Border Ticks
+              {title}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
-              WGS 84 + {catalog.length.toLocaleString()} official NAD83 &amp; NAD27 systems · Border units:{' '}
+              WGS 84 + {catalog.length.toLocaleString()} official NAD83 &amp; NAD27 systems · {unitLabelPrefix}:{' '}
               {draftCrs.isGeographic ? 'Degrees' : unitSystem === 'imperial' ? 'US Survey Feet (ftUS)' : 'Meters (m)'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close coordinate system dialog"
-            className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onChangeUnitSystem && !draftCrs.isGeographic && (
+              <div className="inline-flex p-0.5 bg-slate-100 dark:bg-slate-800 rounded-md">
+                {(['imperial', 'metric'] as const).map((u) => (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() => onChangeUnitSystem(u)}
+                    className={`px-2 py-1 text-[11px] font-mono font-medium rounded transition-colors cursor-pointer ${
+                      unitSystem === u
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {u === 'imperial' ? 'ftUS' : 'm'}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close coordinate system dialog"
+              className="p-1.5 text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 rounded cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -211,7 +243,7 @@ export function PrintCrsModal({
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                 <Sparkles className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
-                <span>Recommended NAD83 &amp; NAD27 Zones for Print Frame</span>
+                <span>{recommendedHeading}</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                 {recommended.map((crs) => {
@@ -385,7 +417,7 @@ export function PrintCrsModal({
         {/* Footer */}
         <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 shrink-0">
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Map neatline tick marks &amp; grid lines will render in the selected projection.
+            {footerHint}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -403,7 +435,7 @@ export function PrintCrsModal({
               }}
               className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Apply Projection
+              {applyLabel}
             </button>
           </div>
         </div>

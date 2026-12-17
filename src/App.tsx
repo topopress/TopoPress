@@ -25,7 +25,9 @@ import type {
   ParcelLayerConfig,
   ParcelProperties,
   ParcelQueryMeta,
+  PrintCrsSelection,
   PrintLayoutConfig,
+  PrintUnitSystem,
   RasterOverlay,
   TileExportConfig,
   VectorLayer,
@@ -39,6 +41,10 @@ import {
   DEED_TRACT_COLOR_PALETTE,
   offsetLatLngByFeet,
 } from './utils/deedPlotter';
+import {
+  applyFeatureStylePatch,
+  type VectorFeatureStylePatch,
+} from './utils/vectorFeatureStyles';
 import type { RenderedPrintSheet } from './utils/exporters';
 import {
   downloadAndSaveTileSet,
@@ -190,6 +196,10 @@ export default function App() {
     showLegend: true,
     showContourLabels: true,
   });
+
+  // Deed Plot POB coordinate system & linear units for manual entry/display
+  const [pobCrs, setPobCrs] = useState<PrintCrsSelection>(DEFAULT_WGS84_CRS);
+  const [pobUnitSystem, setPobUnitSystem] = useState<PrintUnitSystem>('imperial');
 
   // Persist company logo preference safely in localStorage
   useEffect(() => {
@@ -971,10 +981,37 @@ export default function App() {
             opacity: patch.opacity ?? l.opacity,
             visible: patch.visible ?? l.visible,
             createdAt: l.createdAt,
+            previousGeoJson: l.geojson,
           });
           return updated;
         }
         updated = { ...l, ...patch };
+        return updated;
+      })
+    );
+    if (updated) await saveVectorLayer(updated).catch(() => {});
+  };
+
+  const handleUpdateVectorFeatureStyle = async (
+    layerId: string,
+    featureIndex: number,
+    patch: VectorFeatureStylePatch | null
+  ) => {
+    let updated: VectorLayer | null = null;
+    setVectorLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== layerId) return l;
+        if (featureIndex < 0 || featureIndex >= l.geojson.features.length) return l;
+        const nextFeatures = l.geojson.features.map((feat, idx) =>
+          idx === featureIndex ? applyFeatureStylePatch(feat, patch) : feat
+        );
+        updated = {
+          ...l,
+          geojson: {
+            ...l.geojson,
+            features: nextFeatures,
+          },
+        };
         return updated;
       })
     );
@@ -1116,6 +1153,7 @@ export default function App() {
             opacity: l.opacity,
             visible: l.visible,
             createdAt: l.createdAt,
+            previousGeoJson: l.geojson,
           });
           return rebuilt;
         })
@@ -1788,6 +1826,7 @@ export default function App() {
                   onImportVectorFile={handleImportVectorFile}
                   onToggleVectorVisible={handleToggleVectorVisible}
                   onUpdateVectorStyle={handleUpdateVectorStyle}
+                  onUpdateVectorFeatureStyle={handleUpdateVectorFeatureStyle}
                   onDeleteVectorLayer={handleDeleteVectorLayer}
                   onExportVectorDxf={(layer) => setDxfExportLayer(layer)}
                   parcelConfig={parcelConfig}
@@ -1925,6 +1964,10 @@ export default function App() {
                   onUpdateTractData={(id, updater) => handleUpdateDeedTractData(id, updater, false)}
                   onUpdateTractStyle={handleUpdateVectorStyle}
                   viewportCenter={viewportInfo.center}
+                  pobCrs={pobCrs}
+                  onChangePobCrs={setPobCrs}
+                  pobUnitSystem={pobUnitSystem}
+                  onChangePobUnitSystem={setPobUnitSystem}
                   toolMode={toolMode}
                   onChangeToolMode={setToolMode}
                   snapVertexIndex={deedSnapVertexIndex}

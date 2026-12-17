@@ -40,6 +40,15 @@ import {
   zoomToApproxScale,
 } from '../utils/geo';
 import { getTileBlob } from '../utils/tileDb';
+import {
+  getEffectiveFeatureColor,
+  getEffectiveFeatureOpacity,
+  getEffectiveFeatureWeight,
+  getFeatureCustomLabelText,
+  getFeatureLabelAnchor,
+  isFeatureLabelEnabled,
+  isFeatureVisible,
+} from '../utils/vectorFeatureStyles';
 import { formatVerbalScale } from './sidebar/PrintPanel';
 
 interface MapViewportProps {
@@ -191,9 +200,7 @@ function samplePointAtArcDistance(
 function rebuildContourLabels(map: L.Map, group: L.LayerGroup, layers: VectorLayer[]): void {
   group.clearLayers();
 
-  const contourLayers = layers.filter(
-    (l) => l.visible && l.kind === 'contours' && l.showLabels !== false
-  );
+  const contourLayers = layers.filter((l) => l.visible && l.kind === 'contours');
   if (contourLayers.length === 0) return;
 
   const size = map.getSize();
@@ -218,21 +225,28 @@ function rebuildContourLabels(map: L.Map, group: L.LayerGroup, layers: VectorLay
   const placed: Array<{ x: number; y: number }> = [];
 
   for (const layer of contourLayers) {
-    const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(layer.color) ? layer.color : '#9A4A22';
-    const opacity = Math.max(0.25, Math.min(1, layer.opacity));
-
     for (const feature of layer.geojson.features) {
       if (placed.length >= maxLabelsPerView) break;
       const geom = feature.geometry;
       if (!geom) continue;
-      const props = (feature.properties || {}) as Record<string, unknown>;
-      if (!props.isIndex || props.elevation === undefined) continue;
+      if (!isFeatureVisible(feature)) continue;
+      if (!isFeatureLabelEnabled(layer, feature)) continue;
 
-      const elevNum = Number(props.elevation);
-      if (!Number.isFinite(elevNum)) continue;
-      const elevText = Number.isInteger(elevNum)
-        ? String(elevNum)
-        : String(Math.round(elevNum * 10) / 10);
+      const props = (feature.properties || {}) as Record<string, unknown>;
+      const rawCustom = typeof props._labelText === 'string' ? props._labelText.trim() : '';
+      let elevText = rawCustom;
+      if (!elevText) {
+        if (props.elevation === undefined) continue;
+        const elevNum = Number(props.elevation);
+        if (!Number.isFinite(elevNum)) continue;
+        elevText = Number.isInteger(elevNum)
+          ? String(elevNum)
+          : String(Math.round(elevNum * 10) / 10);
+      }
+
+      const rawColor = getEffectiveFeatureColor(layer, feature);
+      const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#9A4A22';
+      const opacity = Math.max(0.25, Math.min(1, getEffectiveFeatureOpacity(layer, feature)));
 
       const lineList: [number, number][][] =
         geom.type === 'LineString'
@@ -325,9 +339,20 @@ function rebuildContourLabels(map: L.Map, group: L.LayerGroup, layers: VectorLay
 
           placed.push({ x: mid.x, y: mid.y });
 
+          const span = document.createElement('span');
+          span.className = 'contour-index-label-text';
+          span.style.position = 'absolute';
+          span.style.left = '0';
+          span.style.top = '0';
+          span.style.transform = `translate(-50%,-50%) rotate(${angleDeg.toFixed(1)}deg)`;
+          span.style.fontSize = `${fontSize.toFixed(1)}px`;
+          span.style.color = safeColor;
+          span.style.opacity = opacity.toFixed(2);
+          span.textContent = elevText;
+
           const icon = L.divIcon({
             className: 'contour-index-label-icon',
-            html: `<span class="contour-index-label-text" style="position:absolute;left:0;top:0;transform:translate(-50%,-50%) rotate(${angleDeg.toFixed(1)}deg);font-size:${fontSize.toFixed(1)}px;color:${safeColor};opacity:${opacity.toFixed(2)};">${elevText}</span>`,
+            html: span,
             iconSize: [0, 0],
             iconAnchor: [0, 0],
           });
@@ -478,27 +503,69 @@ function rebuildDeedPlatLabels(
       return { x: pt.x, y: pt.y };
     });
 
-    layoutInputs.push({
-      tractId: layer.id,
-      tractName: tract.name,
-      color: safeColor,
-      showCallLabels: tract.showCallLabels !== false,
-      autoLeaderLabels: tract.autoLeaderLabels !== false,
-      showTractLabel: tract.showTractLabel !== false,
-      acres: computed.acres,
-      centroidPx: { x: centroidPt.x, y: centroidPt.y },
-      polygonPx,
-      segments: computed.segments.map((seg) => {
+    const boundaryFeat = layer.geojson.features.find(
+      (f) => String((f.properties as Record<string, unknown> | null)?.deedRole || '') === 'boundary'
+    );
+    const showTractLabel = boundaryFeat
+      ? isFeatureVisible(boundaryFeat) && isFeatureLabelEnabled(layer, boundaryFeat)
+      : tract.showTractLabel !== false;
+    const tractColorRaw = boundaryFeat ? getEffectiveFeatureColor(layer, boundaryFeat) : layer.color;
+    const tractSafeColor = /^#[0-9a-fA-F]{3,8}$/.test(tractColorRaw) ? tractColorRaw : safeColor;
+    const customTractName =
+      boundaryFeat && typeof (boundaryFeat.properties as Record<string, unknown> | null)?._labelText === 'string'
+        ? String((boundaryFeat.properties as Record<string, unknown>)._labelText).trim()
+        : '';
+
+    const callFeaturesById = new Map<string, GeoJsonFeature>();
+    const callFeaturesByNum = new Map<number, GeoJsonFeature>();
+    for (const f of layer.geojson.features) {
+      const fp = (f.properties || {}) as Record<string, unknown>;
+      if (fp.deedRole !== 'call') continue;
+      if (typeof fp.callId === 'string' && fp.callId) callFeaturesById.set(fp.callId, f);
+      if (typeof fp.callNumber === 'number') callFeaturesByNum.set(fp.callNumber, f);
+    }
+
+    const visibleLabeledSegments = computed.segments
+      .map((seg) => {
+        const callFeat =
+          callFeaturesById.get(seg.call.id) ?? callFeaturesByNum.get(seg.index + 1);
+        if (callFeat) {
+          if (!isFeatureVisible(callFeat) || !isFeatureLabelEnabled(layer, callFeat)) {
+            return null;
+          }
+        } else if (tract.showCallLabels === false) {
+          return null;
+        }
         const p1 = map.latLngToLayerPoint([seg.startLatLng.lat, seg.startLatLng.lng]);
         const p2 = map.latLngToLayerPoint([seg.endLatLng.lat, seg.endLatLng.lng]);
+        const segColorRaw = callFeat ? getEffectiveFeatureColor(layer, callFeat) : layer.color;
+        const segSafeColor = /^#[0-9a-fA-F]{3,8}$/.test(segColorRaw) ? segColorRaw : safeColor;
+        const customCallText =
+          callFeat && typeof (callFeat.properties as Record<string, unknown> | null)?._labelText === 'string'
+            ? String((callFeat.properties as Record<string, unknown>)._labelText).trim()
+            : '';
         return {
           index: seg.index,
           lineName: seg.lineName,
-          platLabel: seg.platLabel,
+          platLabel: customCallText || seg.platLabel,
+          color: segSafeColor,
           p1: { x: p1.x, y: p1.y },
           p2: { x: p2.x, y: p2.y },
         };
-      }),
+      })
+      .filter((s): s is NonNullable<typeof s> => s !== null);
+
+    layoutInputs.push({
+      tractId: layer.id,
+      tractName: customTractName || tract.name,
+      color: tractSafeColor,
+      showCallLabels: visibleLabeledSegments.length > 0,
+      autoLeaderLabels: tract.autoLeaderLabels !== false,
+      showTractLabel,
+      acres: computed.acres,
+      centroidPx: { x: centroidPt.x, y: centroidPt.y },
+      polygonPx,
+      segments: visibleLabeledSegments,
     });
   }
 
@@ -736,9 +803,7 @@ function rebuildSavedParcelLabels(
   layers: VectorLayer[]
 ): void {
   group.clearLayers();
-  const savedParcelLayers = layers.filter(
-    (l) => l.visible && l.kind === 'parcels' && l.showLabels !== false
-  );
+  const savedParcelLayers = layers.filter((l) => l.visible && l.kind === 'parcels');
   if (savedParcelLayers.length === 0) return;
 
   const viewBounds = map.getBounds();
@@ -748,6 +813,8 @@ function rebuildSavedParcelLabels(
     for (const feature of layer.geojson.features) {
       if (placedLabels.length >= 150) return;
       if (!feature.geometry) continue;
+      if (!isFeatureVisible(feature)) continue;
+      if (!isFeatureLabelEnabled(layer, feature)) continue;
       const bbox = computeFeatureBbox(feature.geometry);
       if (!bbox) continue;
 
@@ -774,6 +841,7 @@ function rebuildSavedParcelLabels(
       }
 
       const props = (feature.properties || {}) as Record<string, unknown>;
+      const customLabel = typeof props._labelText === 'string' ? props._labelText.trim() : '';
       const rawOwner = typeof props.owner === 'string' ? props.owner.trim() : '';
       const rawParcelId =
         props.parcelId !== undefined && props.parcelId !== null
@@ -781,10 +849,11 @@ function rebuildSavedParcelLabels(
           : typeof props.name === 'string'
           ? props.name.trim()
           : '';
-      const ownerShort =
-        rawOwner && rawOwner !== 'Not Listed in Public GIS'
-          ? rawOwner.slice(0, 22)
-          : rawParcelId.slice(0, 18);
+      const ownerShort = customLabel
+        ? customLabel.slice(0, 28)
+        : rawOwner && rawOwner !== 'Not Listed in Public GIS'
+        ? rawOwner.slice(0, 22)
+        : rawParcelId.slice(0, 18);
 
       const rawAcres =
         typeof props.acreage === 'number'
@@ -834,6 +903,72 @@ function rebuildSavedParcelLabels(
   }
 }
 
+function rebuildCustomFeatureLabels(
+  map: L.Map,
+  group: L.LayerGroup,
+  layers: VectorLayer[]
+): void {
+  group.clearLayers();
+  const customLayers = layers.filter(
+    (l) => l.visible && (l.kind === 'drawn' || l.kind === 'imported')
+  );
+  if (customLayers.length === 0) return;
+
+  const viewBounds = map.getBounds().pad(0.08);
+  const placed: Array<{ x: number; y: number }> = [];
+
+  for (const layer of customLayers) {
+    layer.geojson.features.forEach((feature, idx) => {
+      if (placed.length >= 160) return;
+      if (!feature.geometry) return;
+      if (!isFeatureVisible(feature)) return;
+      if (!isFeatureLabelEnabled(layer, feature)) return;
+
+      const anchor = getFeatureLabelAnchor(feature);
+      if (!anchor) return;
+      if (!viewBounds.contains([anchor.lat, anchor.lng])) return;
+
+      const pt = map.latLngToContainerPoint([anchor.lat, anchor.lng]);
+      if (placed.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 42)) return;
+
+      const labelText = getFeatureCustomLabelText(layer, feature, idx);
+      if (!labelText) return;
+
+      placed.push({ x: pt.x, y: pt.y });
+
+      const rawColor = getEffectiveFeatureColor(layer, feature);
+      const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(rawColor) ? rawColor : '#0f172a';
+      const isPoint = feature.geometry.type === 'Point' || feature.geometry.type === 'MultiPoint';
+
+      const el = document.createElement('div');
+      el.style.position = 'absolute';
+      el.style.left = '0';
+      el.style.top = '0';
+      el.style.transform = isPoint ? 'translate(-50%, calc(-100% - 8px))' : 'translate(-50%, -50%)';
+      el.style.whiteSpace = 'nowrap';
+      el.style.fontSize = '11px';
+      el.style.fontWeight = '600';
+      el.style.color = safeColor;
+      el.style.textShadow =
+        '-1.2px -1.2px 0 rgba(255,255,255,0.96), 1.2px -1.2px 0 rgba(255,255,255,0.96), -1.2px 1.2px 0 rgba(255,255,255,0.96), 1.2px 1.2px 0 rgba(255,255,255,0.96), 0 0 4px rgba(255,255,255,0.95)';
+      el.style.pointerEvents = 'none';
+      el.textContent = labelText.slice(0, 48);
+
+      L.marker([anchor.lat, anchor.lng], {
+        icon: L.divIcon({
+          className: 'contour-index-label-icon',
+          html: el,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 248,
+      }).addTo(group);
+    });
+  }
+}
+
 export function MapViewport({
   baseLayer,
   baseOpacity,
@@ -872,6 +1007,7 @@ export function MapViewport({
   const contourLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const deedLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const savedParcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
+  const customFeatureLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const snapPreviewGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
@@ -952,6 +1088,7 @@ export function MapViewport({
     contourLabelGroupRef.current = L.layerGroup().addTo(map);
     deedLabelGroupRef.current = L.layerGroup().addTo(map);
     savedParcelLabelGroupRef.current = L.layerGroup().addTo(map);
+    customFeatureLabelGroupRef.current = L.layerGroup().addTo(map);
     snapPreviewGroupRef.current = L.layerGroup().addTo(map);
     parcelGroupRef.current = L.layerGroup().addTo(map);
     parcelLabelGroupRef.current = L.layerGroup().addTo(map);
@@ -981,6 +1118,9 @@ export function MapViewport({
       }
       if (savedParcelLabelGroupRef.current) {
         rebuildSavedParcelLabels(map, savedParcelLabelGroupRef.current, vectorLayersRef.current);
+      }
+      if (customFeatureLabelGroupRef.current) {
+        rebuildCustomFeatureLabels(map, customFeatureLabelGroupRef.current, vectorLayersRef.current);
       }
       onViewportRef.current({
         center: { lat: c.lat, lng: c.lng },
@@ -1431,67 +1571,75 @@ export function MapViewport({
     for (const layer of vectorLayers) {
       if (!layer.visible) continue;
       const geoLayer = L.geoJSON(layer.geojson as unknown as GeoJSON.GeoJsonObject, {
+        filter: (feature) => isFeatureVisible(feature as unknown as GeoJsonFeature),
         style: (feature) => {
+          const gf = feature as unknown as GeoJsonFeature | undefined;
           const props = (feature?.properties || {}) as Record<string, unknown>;
+          const fColor = gf ? getEffectiveFeatureColor(layer, gf) : layer.color;
+          const fWeight = gf ? getEffectiveFeatureWeight(layer, gf) : layer.weight;
+          const fOpacity = gf ? getEffectiveFeatureOpacity(layer, gf) : layer.opacity;
           const isIndex = Boolean(props.isIndex);
           if (layer.kind === 'contours') {
             return {
-              color: layer.color,
-              weight: isIndex ? Math.max(1.8, layer.weight * 1.7) : Math.max(0.8, layer.weight * 0.8),
-              opacity: isIndex ? Math.min(1, layer.opacity) : layer.opacity * 0.72,
+              color: fColor,
+              weight: isIndex ? Math.max(1.8, fWeight * 1.7) : Math.max(0.8, fWeight * 0.8),
+              opacity: isIndex ? Math.min(1, fOpacity) : fOpacity * 0.72,
             };
           }
           if (layer.kind === 'deed') {
             const role = String(props.deedRole || '');
             if (role === 'closing-tie') {
               return {
-                color: layer.color,
-                weight: Math.max(1.5, layer.weight * 0.75),
-                opacity: layer.opacity * 0.75,
+                color: fColor,
+                weight: Math.max(1.5, fWeight * 0.75),
+                opacity: fOpacity * 0.75,
                 dashArray: '6 5',
               };
             }
             if (role === 'call') {
               return {
-                color: layer.color,
-                weight: layer.id === activeDeedTractId ? Math.max(2.6, layer.weight + 0.4) : layer.weight,
-                opacity: layer.opacity,
+                color: fColor,
+                weight: layer.id === activeDeedTractId ? Math.max(2.6, fWeight + 0.4) : fWeight,
+                opacity: fOpacity,
               };
             }
             return {
-              color: layer.color,
-              weight: layer.id === activeDeedTractId ? Math.max(2.4, layer.weight) : layer.weight,
-              opacity: layer.opacity,
-              fillColor: layer.color,
-              fillOpacity: layer.opacity * 0.14,
+              color: fColor,
+              weight: layer.id === activeDeedTractId ? Math.max(2.4, fWeight) : fWeight,
+              opacity: fOpacity,
+              fillColor: fColor,
+              fillOpacity: fOpacity * 0.14,
             };
           }
           return {
-            color: layer.color,
-            weight: layer.weight,
-            opacity: layer.opacity,
-            fillColor: layer.color,
+            color: fColor,
+            weight: fWeight,
+            opacity: fOpacity,
+            fillColor: fColor,
             fillRule: 'nonzero',
-            fillOpacity: layer.opacity * 0.18,
+            fillOpacity: fOpacity * 0.18,
           };
         },
         pointToLayer: (feature, latlng) => {
+          const gf = feature as unknown as GeoJsonFeature;
           const props = (feature?.properties || {}) as Record<string, unknown>;
+          const fColor = getEffectiveFeatureColor(layer, gf);
+          const fOpacity = getEffectiveFeatureOpacity(layer, gf);
           if (layer.kind === 'deed' && props.deedRole === 'pob') {
             return L.circleMarker(latlng, {
               radius: 4.5,
               color: '#ffffff',
               weight: 2,
-              fillColor: layer.color,
-              fillOpacity: layer.opacity,
+              fillColor: fColor,
+              fillOpacity: fOpacity,
             });
           }
           return L.circleMarker(latlng, {
             radius: 5.5,
             color: '#ffffff',
             weight: 2,
-            fillColor: layer.color,
-            fillOpacity: layer.opacity,
+            fillColor: fColor,
+            fillOpacity: fOpacity,
           });
         },
         onEachFeature: (feature, leafletLayer) => {
@@ -1672,6 +1820,9 @@ export function MapViewport({
     }
     if (mapRef.current && savedParcelLabelGroupRef.current) {
       rebuildSavedParcelLabels(mapRef.current, savedParcelLabelGroupRef.current, vectorLayers);
+    }
+    if (mapRef.current && customFeatureLabelGroupRef.current) {
+      rebuildCustomFeatureLabels(mapRef.current, customFeatureLabelGroupRef.current, vectorLayers);
     }
   }, [vectorLayers, printConfig.unitSystem, activeDeedTractId, toolMode, deedSnapVertexIndex]);
 

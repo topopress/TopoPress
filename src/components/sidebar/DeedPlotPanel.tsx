@@ -12,6 +12,7 @@ import {
   EyeOff,
   FileCode2,
   FileSpreadsheet,
+  Globe,
   Magnet,
   MapPin,
   Move,
@@ -19,6 +20,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
+import proj4 from 'proj4';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BoundingBox,
@@ -26,6 +28,8 @@ import type {
   DeedDistanceUnit,
   DeedTractData,
   MapToolMode,
+  PrintCrsSelection,
+  PrintUnitSystem,
   VectorLayer,
 } from '../../types/map';
 import {
@@ -39,7 +43,9 @@ import {
   parseDistanceInput,
   reverseCarlsonBearing,
 } from '../../utils/deedPlotter';
+import { US_SURVEY_FEET_PER_METER } from '../../utils/dxfExporter';
 import { computeGeoJsonBounds } from '../../utils/geo';
+import { PrintCrsModal } from '../PrintCrsModal';
 
 interface DeedPlotPanelProps {
   deedLayers: VectorLayer[];
@@ -54,6 +60,10 @@ interface DeedPlotPanelProps {
     patch: Partial<Pick<VectorLayer, 'color' | 'weight' | 'opacity' | 'visible'>>
   ) => void;
   viewportCenter: { lat: number; lng: number };
+  pobCrs: PrintCrsSelection;
+  onChangePobCrs: (crs: PrintCrsSelection) => void;
+  pobUnitSystem: PrintUnitSystem;
+  onChangePobUnitSystem: (unitSystem: PrintUnitSystem) => void;
   toolMode: MapToolMode;
   onChangeToolMode: (mode: MapToolMode) => void;
   snapVertexIndex: number;
@@ -84,6 +94,10 @@ export function DeedPlotPanel({
   onUpdateTractData,
   onUpdateTractStyle,
   viewportCenter,
+  pobCrs,
+  onChangePobCrs,
+  pobUnitSystem,
+  onChangePobUnitSystem,
   toolMode,
   onChangeToolMode,
   snapVertexIndex,
@@ -118,20 +132,51 @@ export function DeedPlotPanel({
   const [bulkText, setBulkText] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
 
-  // Positioning helpers
+  // Positioning helpers & POB CRS modal
   const [nudgeStepFt, setNudgeStepFt] = useState<number>(25);
-  const [pobLatDraft, setPobLatDraft] = useState('');
-  const [pobLngDraft, setPobLngDraft] = useState('');
+  const [pobCoord1Draft, setPobCoord1Draft] = useState('');
+  const [pobCoord2Draft, setPobCoord2Draft] = useState('');
+  const [pobCoordError, setPobCoordError] = useState<string | null>(null);
+  const [pobCrsModalOpen, setPobCrsModalOpen] = useState(false);
 
   const bearingRef = useRef<HTMLInputElement | null>(null);
   const distanceRef = useRef<HTMLInputElement | null>(null);
 
+  const pobProjScale = pobCrs.isGeographic
+    ? 1
+    : pobUnitSystem === 'imperial'
+    ? US_SURVEY_FEET_PER_METER
+    : 1;
+
   useEffect(() => {
-    if (activeTract) {
-      setPobLatDraft(activeTract.pob.lat.toFixed(6));
-      setPobLngDraft(activeTract.pob.lng.toFixed(6));
+    if (!activeTract) return;
+    setPobCoordError(null);
+    const { lat, lng } = activeTract.pob;
+    if (pobCrs.isGeographic && pobCrs.code === 'EPSG:4326') {
+      setPobCoord1Draft(lat.toFixed(6));
+      setPobCoord2Draft(lng.toFixed(6));
+      return;
     }
-  }, [activeTract?.id, activeTract?.pob.lat, activeTract?.pob.lng]);
+    try {
+      const [rx, ry] = proj4('EPSG:4326', pobCrs.proj4Meters).forward([lng, lat]);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) {
+        throw new Error('Out of projection bounds');
+      }
+      if (pobCrs.isGeographic) {
+        // Geographic CRS: coord1 = Lat, coord2 = Lon
+        setPobCoord1Draft(ry.toFixed(6));
+        setPobCoord2Draft(rx.toFixed(6));
+      } else {
+        // Projected CRS: coord1 = Northing (Y), coord2 = Easting (X)
+        setPobCoord1Draft((ry * pobProjScale).toFixed(2));
+        setPobCoord2Draft((rx * pobProjScale).toFixed(2));
+      }
+    } catch {
+      setPobCoord1Draft(lat.toFixed(6));
+      setPobCoord2Draft(lng.toFixed(6));
+      setPobCoordError('POB lies outside the selected projection domain.');
+    }
+  }, [activeTract?.id, activeTract?.pob.lat, activeTract?.pob.lng, pobCrs, pobProjScale]);
 
   // Clamp snapVertexIndex if active tract changes or calls shrink
   useEffect(() => {
@@ -263,16 +308,65 @@ export function DeedPlotPanel({
 
   const handleApplyPobCoords = () => {
     if (!activeTract) return;
-    const lat = Number(pobLatDraft);
-    const lng = Number(pobLngDraft);
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -85 || lat > 85 || lng < -180 || lng > 180) {
+    setPobCoordError(null);
+    const v1 = Number(pobCoord1Draft.replace(/[,°\s]/g, ''));
+    const v2 = Number(pobCoord2Draft.replace(/[,°\s]/g, ''));
+    if (!Number.isFinite(v1) || !Number.isFinite(v2)) {
+      setPobCoordError('Enter valid numeric coordinates.');
       return;
     }
+
+    let lat: number;
+    let lng: number;
+    if (pobCrs.isGeographic && pobCrs.code === 'EPSG:4326') {
+      lat = v1;
+      lng = v2;
+    } else if (pobCrs.isGeographic) {
+      try {
+        const [outLng, outLat] = proj4('EPSG:4326', pobCrs.proj4Meters).inverse([v2, v1]);
+        lat = outLat;
+        lng = outLng;
+      } catch {
+        setPobCoordError('Unable to convert coordinates from selected datum.');
+        return;
+      }
+    } else {
+      // Projected CRS: v1 = Northing (Y), v2 = Easting (X)
+      try {
+        const eMeters = v2 / pobProjScale;
+        const nMeters = v1 / pobProjScale;
+        const [outLng, outLat] = proj4('EPSG:4326', pobCrs.proj4Meters).inverse([eMeters, nMeters]);
+        lat = outLat;
+        lng = outLng;
+      } catch {
+        setPobCoordError('Coordinates fall outside the selected projection.');
+        return;
+      }
+    }
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -85 || lat > 85 || lng < -180 || lng > 180) {
+      setPobCoordError('Converted coordinate is out of valid map bounds (-85°..85° lat, -180°..180° lon).');
+      return;
+    }
+
     onUpdateTractData(activeTract.id, (prev) => ({
       ...prev,
       pob: { lat, lng },
     }));
   };
+
+  const pobCrsBadgeLabel =
+    pobCrs.code === 'EPSG:4326' ? 'WGS84' : pobCrs.code;
+
+  const pobModalBounds: BoundingBox = useMemo(() => {
+    const center = activeTract?.pob ?? viewportCenter;
+    return {
+      north: Math.min(84.5, center.lat + 0.05),
+      south: Math.max(-84.5, center.lat - 0.05),
+      east: Math.min(179.9, center.lng + 0.06),
+      west: Math.max(-179.9, center.lng - 0.06),
+    };
+  }, [activeTract?.pob.lat, activeTract?.pob.lng, viewportCenter.lat, viewportCenter.lng]);
 
   return (
     <div className="p-4 space-y-5">
@@ -1082,11 +1176,19 @@ export function DeedPlotPanel({
               </div>
             </div>
 
-            {/* Direct POB Coordinates */}
+            {/* Direct POB Coordinates (Clickable Coordinate System Selector) */}
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                  POB Coordinates (WGS84)
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400 flex items-center gap-1 min-w-0">
+                  <span className="shrink-0">POB Coordinates</span>
+                  <button
+                    type="button"
+                    onClick={() => setPobCrsModalOpen(true)}
+                    title={`Click to change coordinate system (${pobCrs.name} · ${pobCrs.code})`}
+                    className="inline-flex items-center gap-0.5 text-blue-700 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 hover:underline font-mono cursor-pointer truncate"
+                  >
+                    <span>({pobCrsBadgeLabel})</span>
+                  </button>
                 </span>
                 <button
                   type="button"
@@ -1096,34 +1198,85 @@ export function DeedPlotPanel({
                       pob: { lat: viewportCenter.lat, lng: viewportCenter.lng },
                     }))
                   }
-                  className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                  className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline cursor-pointer shrink-0"
                 >
                   Move to map center
                 </button>
               </div>
-              <div className="grid grid-cols-[1fr_1fr_auto] gap-1.5">
-                <input
-                  type="text"
-                  value={pobLatDraft}
-                  onChange={(e) => setPobLatDraft(e.target.value)}
-                  onBlur={handleApplyPobCoords}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleApplyPobCoords();
-                  }}
-                  aria-label="POB Latitude"
-                  className="px-2 py-1 text-[11px] font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-                />
-                <input
-                  type="text"
-                  value={pobLngDraft}
-                  onChange={(e) => setPobLngDraft(e.target.value)}
-                  onBlur={handleApplyPobCoords}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleApplyPobCoords();
-                  }}
-                  aria-label="POB Longitude"
-                  className="px-2 py-1 text-[11px] font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
-                />
+
+              {pobCrs.code !== 'EPSG:4326' && (
+                <div className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80">
+                  <button
+                    type="button"
+                    onClick={() => setPobCrsModalOpen(true)}
+                    title="Change POB coordinate system"
+                    className="inline-flex items-center gap-1 text-[10px] text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 min-w-0 truncate cursor-pointer"
+                  >
+                    <Globe className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <span className="truncate">{pobCrs.name}</span>
+                  </button>
+                  {!pobCrs.isGeographic && (
+                    <div className="inline-flex p-0.5 bg-slate-200/80 dark:bg-slate-900 rounded shrink-0">
+                      {(['imperial', 'metric'] as const).map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          onClick={() => onChangePobUnitSystem(u)}
+                          className={`px-1.5 py-0.5 text-[10px] font-mono rounded transition-colors cursor-pointer ${
+                            pobUnitSystem === u
+                              ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-slate-100 shadow-xs'
+                              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          {u === 'imperial' ? 'ftUS' : 'm'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-[1fr_1fr_auto] gap-1.5 items-end">
+                <div>
+                  <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    {pobCrs.isGeographic
+                      ? 'Latitude (°)'
+                      : `Northing N (${pobUnitSystem === 'imperial' ? 'ftUS' : 'm'})`}
+                  </label>
+                  <input
+                    type="text"
+                    value={pobCoord1Draft}
+                    onChange={(e) => {
+                      setPobCoord1Draft(e.target.value);
+                      setPobCoordError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleApplyPobCoords();
+                    }}
+                    aria-label={pobCrs.isGeographic ? 'POB Latitude' : 'POB Northing'}
+                    className="w-full px-2 py-1 text-[11px] font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">
+                    {pobCrs.isGeographic
+                      ? 'Longitude (°)'
+                      : `Easting E (${pobUnitSystem === 'imperial' ? 'ftUS' : 'm'})`}
+                  </label>
+                  <input
+                    type="text"
+                    value={pobCoord2Draft}
+                    onChange={(e) => {
+                      setPobCoord2Draft(e.target.value);
+                      setPobCoordError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleApplyPobCoords();
+                    }}
+                    aria-label={pobCrs.isGeographic ? 'POB Longitude' : 'POB Easting'}
+                    className="w-full px-2 py-1 text-[11px] font-mono tabular-nums bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                  />
+                </div>
                 <button
                   type="button"
                   onClick={handleApplyPobCoords}
@@ -1132,6 +1285,9 @@ export function DeedPlotPanel({
                   Set
                 </button>
               </div>
+              {pobCoordError && (
+                <p className="text-[11px] text-rose-600 dark:text-rose-400">{pobCoordError}</p>
+              )}
             </div>
           </section>
 
@@ -1188,6 +1344,21 @@ export function DeedPlotPanel({
           </section>
         </>
       )}
+
+      <PrintCrsModal
+        open={pobCrsModalOpen}
+        currentCrs={pobCrs}
+        unitSystem={pobUnitSystem}
+        frameBounds={pobModalBounds}
+        onSelect={(crs) => onChangePobCrs(crs)}
+        onChangeUnitSystem={onChangePobUnitSystem}
+        onClose={() => setPobCrsModalOpen(false)}
+        title="POB Coordinate System"
+        recommendedHeading="Recommended NAD83 & NAD27 Zones near POB"
+        footerHint="POB coordinates will display and accept manual entry in the selected system."
+        applyLabel="Use Coordinate System"
+        unitLabelPrefix="POB units"
+      />
     </div>
   );
 }

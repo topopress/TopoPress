@@ -31,6 +31,15 @@ import {
   tileToBounds,
 } from './geo';
 import { getAllTilesForSet, saveTileSetWithBlobs } from './tileDb';
+import {
+  getEffectiveFeatureColor,
+  getEffectiveFeatureOpacity,
+  getEffectiveFeatureWeight,
+  getFeatureCustomLabelText,
+  getFeatureLabelAnchor,
+  isFeatureLabelEnabled,
+  isFeatureVisible,
+} from './vectorFeatureStyles';
 
 export function triggerFileDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -151,20 +160,29 @@ function drawVectorsOnMapRect(
   for (const layer of vectorLayers) {
     if (!layer.visible) continue;
     ctx.save();
-    ctx.globalAlpha = layer.opacity;
-    ctx.strokeStyle = layer.color;
-    ctx.fillStyle = layer.color;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    const allowLayerLabels =
-      includeContourLabels && layer.kind === 'contours' && layer.showLabels !== false;
-    const labelCandidates: Array<{ x: number; y: number; text: string; angle: number }> = [];
+    const labelCandidates: Array<{
+      x: number;
+      y: number;
+      text: string;
+      angle: number;
+      color: string;
+    }> = [];
     const parcelLabelCandidates: Array<{ x: number; y: number; owner: string; acres: string }> = [];
+    const customLabelCandidates: Array<{
+      x: number;
+      y: number;
+      text: string;
+      color: string;
+      isPoint: boolean;
+    }> = [];
 
     const collectLineLabelCandidates = (
       projectedPts: Array<[number, number]>,
-      elevText: string
+      elevText: string,
+      color: string
     ) => {
       if (projectedPts.length < 3) return;
       const cumLen: number[] = new Array(projectedPts.length);
@@ -230,18 +248,32 @@ function drawVectorsOnMapRect(
         let angle = Math.atan2(y2 - y1, x2 - x1);
         if (angle > Math.PI / 2) angle -= Math.PI;
         if (angle < -Math.PI / 2) angle += Math.PI;
-        labelCandidates.push({ x: mx, y: my, text: elevText, angle });
+        labelCandidates.push({ x: mx, y: my, text: elevText, angle, color });
       }
     };
 
-    for (const feature of layer.geojson.features) {
+    layer.geojson.features.forEach((feature, featIdx) => {
       const geom = feature.geometry;
-      if (!geom) continue;
-      const props = feature.properties || {};
+      if (!geom) return;
+      if (!isFeatureVisible(feature)) return;
+
+      const props = (feature.properties || {}) as Record<string, unknown>;
       const isIndex = Boolean(props.isIndex);
       const deedRole = layer.kind === 'deed' ? String(props.deedRole || '') : '';
-      const baseWeight = Math.max(0.75, layer.weight) * scaleFactor;
+      const fColor = getEffectiveFeatureColor(layer, feature);
+      const fWeight = getEffectiveFeatureWeight(layer, feature);
+      const fOpacity = getEffectiveFeatureOpacity(layer, feature);
+      const baseWeight = Math.max(0.75, fWeight) * scaleFactor;
+
+      ctx.globalAlpha = fOpacity;
+      ctx.strokeStyle = fColor;
+      ctx.fillStyle = fColor;
       ctx.lineWidth = layer.kind === 'contours' ? (isIndex ? baseWeight * 1.85 : baseWeight * 0.85) : baseWeight;
+
+      const allowContourFeatureLabel =
+        includeContourLabels && layer.kind === 'contours' && isFeatureLabelEnabled(layer, feature);
+      const customLabelOverride =
+        typeof props._labelText === 'string' ? props._labelText.trim() : '';
 
       if (geom.type === 'Point') {
         const [lng, lat] = geom.coordinates as [number, number];
@@ -268,16 +300,16 @@ function drawVectorsOnMapRect(
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1.5 * scaleFactor;
           ctx.stroke();
-          ctx.strokeStyle = layer.color;
+          ctx.strokeStyle = fColor;
         }
       } else if (geom.type === 'LineString') {
         const coords = geom.coordinates as [number, number][];
-        if (coords.length < 2) continue;
+        if (coords.length < 2) return;
         const projected: Array<[number, number]> = new Array(coords.length);
         ctx.save();
         if (deedRole === 'closing-tie') {
           ctx.setLineDash([6 * scaleFactor, 4.5 * scaleFactor]);
-          ctx.globalAlpha = layer.opacity * 0.75;
+          ctx.globalAlpha = fOpacity * 0.75;
         }
         ctx.beginPath();
         coords.forEach(([lng, lat], idx) => {
@@ -289,14 +321,17 @@ function drawVectorsOnMapRect(
         ctx.stroke();
         ctx.restore();
 
-        if (allowLayerLabels && isIndex && props.elevation !== undefined) {
-          const elevNum = Number(props.elevation);
-          if (Number.isFinite(elevNum)) {
-            const elevText = Number.isInteger(elevNum)
-              ? String(elevNum)
-              : String(Math.round(elevNum * 10) / 10);
-            collectLineLabelCandidates(projected, elevText);
+        if (allowContourFeatureLabel) {
+          let elevText = customLabelOverride;
+          if (!elevText && props.elevation !== undefined) {
+            const elevNum = Number(props.elevation);
+            if (Number.isFinite(elevNum)) {
+              elevText = Number.isInteger(elevNum)
+                ? String(elevNum)
+                : String(Math.round(elevNum * 10) / 10);
+            }
           }
+          if (elevText) collectLineLabelCandidates(projected, elevText, fColor);
         }
       } else if (geom.type === 'MultiLineString') {
         const lines = geom.coordinates as [number, number][][];
@@ -312,14 +347,17 @@ function drawVectorsOnMapRect(
           });
           ctx.stroke();
 
-          if (allowLayerLabels && isIndex && props.elevation !== undefined) {
-            const elevNum = Number(props.elevation);
-            if (Number.isFinite(elevNum)) {
-              const elevText = Number.isInteger(elevNum)
-                ? String(elevNum)
-                : String(Math.round(elevNum * 10) / 10);
-              collectLineLabelCandidates(projected, elevText);
+          if (allowContourFeatureLabel) {
+            let elevText = customLabelOverride;
+            if (!elevText && props.elevation !== undefined) {
+              const elevNum = Number(props.elevation);
+              if (Number.isFinite(elevNum)) {
+                elevText = Number.isInteger(elevNum)
+                  ? String(elevNum)
+                  : String(Math.round(elevNum * 10) / 10);
+              }
             }
+            if (elevText) collectLineLabelCandidates(projected, elevText, fColor);
           }
         }
       } else if (geom.type === 'Polygon' || geom.type === 'MultiPolygon') {
@@ -346,7 +384,7 @@ function drawVectorsOnMapRect(
           });
           ctx.closePath();
           ctx.save();
-          ctx.globalAlpha = layer.opacity * (layer.kind === 'deed' ? 0.12 : 0.18);
+          ctx.globalAlpha = fOpacity * (layer.kind === 'deed' ? 0.12 : 0.18);
           ctx.fill();
           ctx.restore();
           ctx.stroke();
@@ -354,7 +392,7 @@ function drawVectorsOnMapRect(
 
         if (
           layer.kind === 'parcels' &&
-          layer.showLabels !== false &&
+          isFeatureLabelEnabled(layer, feature) &&
           Number.isFinite(minPx) &&
           Math.max(maxPx - minPx, maxPy - minPy) >= 18 * scaleFactor
         ) {
@@ -365,10 +403,11 @@ function drawVectorsOnMapRect(
               : typeof props.name === 'string'
               ? props.name.trim()
               : '';
-          const ownerShort =
-            rawOwner && rawOwner !== 'Not Listed in Public GIS'
-              ? rawOwner.slice(0, 22)
-              : rawParcelId.slice(0, 18);
+          const ownerShort = customLabelOverride
+            ? customLabelOverride.slice(0, 28)
+            : rawOwner && rawOwner !== 'Not Listed in Public GIS'
+            ? rawOwner.slice(0, 22)
+            : rawParcelId.slice(0, 18);
           const rawAcres =
             typeof props.acreage === 'number'
               ? props.acreage
@@ -387,7 +426,27 @@ function drawVectorsOnMapRect(
           }
         }
       }
-    }
+
+      if (
+        (layer.kind === 'drawn' || layer.kind === 'imported') &&
+        isFeatureLabelEnabled(layer, feature)
+      ) {
+        const anchor = getFeatureLabelAnchor(feature);
+        if (anchor) {
+          const [ax, ay] = project(anchor.lng, anchor.lat);
+          const text = getFeatureCustomLabelText(layer, feature, featIdx);
+          if (text) {
+            customLabelCandidates.push({
+              x: ax,
+              y: ay,
+              text: text.slice(0, 48),
+              color: fColor,
+              isPoint: geom.type === 'Point' || geom.type === 'MultiPoint',
+            });
+          }
+        }
+      }
+    });
 
     // Draw de-cluttered saved parcel owner & acreage labels above polygon strokes
     if (parcelLabelCandidates.length > 0) {
@@ -431,6 +490,31 @@ function drawVectorsOnMapRect(
       ctx.restore();
     }
 
+    // Draw custom labels for drawn / imported vector features
+    if (customLabelCandidates.length > 0) {
+      const placedCustom: Array<{ x: number; y: number }> = [];
+      const minSpacing = 40 * scaleFactor;
+      const customPx = Math.max(8, Math.round(9.5 * scaleFactor * 10) / 10);
+      ctx.save();
+      ctx.font = `600 ${customPx}px "DM Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+      ctx.lineWidth = Math.max(2.4, 2.8 * scaleFactor);
+
+      for (const lbl of customLabelCandidates) {
+        if (placedCustom.some((p) => Math.hypot(p.x - lbl.x, p.y - lbl.y) < minSpacing)) {
+          continue;
+        }
+        placedCustom.push({ x: lbl.x, y: lbl.y });
+        const ly = lbl.isPoint ? lbl.y - 10 * scaleFactor : lbl.y;
+        ctx.strokeText(lbl.text, lbl.x, ly);
+        ctx.fillStyle = lbl.color;
+        ctx.fillText(lbl.text, lbl.x, ly);
+      }
+      ctx.restore();
+    }
+
     // Draw de-cluttered contour elevation labels
     if (labelCandidates.length > 0) {
       const placed: Array<{ x: number; y: number }> = [];
@@ -449,7 +533,7 @@ function drawVectorsOnMapRect(
         ctx.lineWidth = Math.max(2.5, 3 * scaleFactor * zoomFontMult);
         ctx.strokeStyle = 'rgba(255,255,255,0.92)';
         ctx.strokeText(lbl.text, 0, 0);
-        ctx.fillStyle = layer.color;
+        ctx.fillStyle = lbl.color;
         ctx.fillText(lbl.text, 0, 0);
         ctx.restore();
       }
@@ -475,27 +559,67 @@ function drawVectorsOnMapRect(
         const [vx, vy] = project(v.lng, v.lat);
         return { x: vx, y: vy };
       });
-      deedLayoutInputs.push({
-        tractId: layer.id,
-        tractName: tract.name,
-        color: layer.color,
-        showCallLabels: tract.showCallLabels !== false,
-        autoLeaderLabels: tract.autoLeaderLabels !== false,
-        showTractLabel: tract.showTractLabel !== false,
-        acres: computed.acres,
-        centroidPx: { x: cx, y: cy },
-        polygonPx,
-        segments: computed.segments.map((seg) => {
+
+      const boundaryFeat = layer.geojson.features.find(
+        (f) => String((f.properties as Record<string, unknown> | null)?.deedRole || '') === 'boundary'
+      );
+      const showTractLabel = boundaryFeat
+        ? isFeatureVisible(boundaryFeat) && isFeatureLabelEnabled(layer, boundaryFeat)
+        : tract.showTractLabel !== false;
+      const tractColor = boundaryFeat ? getEffectiveFeatureColor(layer, boundaryFeat) : layer.color;
+      const customTractName =
+        boundaryFeat && typeof (boundaryFeat.properties as Record<string, unknown> | null)?._labelText === 'string'
+          ? String((boundaryFeat.properties as Record<string, unknown>)._labelText).trim()
+          : '';
+
+      const callFeaturesById = new Map<string, (typeof layer.geojson.features)[number]>();
+      const callFeaturesByNum = new Map<number, (typeof layer.geojson.features)[number]>();
+      for (const f of layer.geojson.features) {
+        const fp = (f.properties || {}) as Record<string, unknown>;
+        if (fp.deedRole !== 'call') continue;
+        if (typeof fp.callId === 'string' && fp.callId) callFeaturesById.set(fp.callId, f);
+        if (typeof fp.callNumber === 'number') callFeaturesByNum.set(fp.callNumber, f);
+      }
+
+      const visibleLabeledSegments = computed.segments
+        .map((seg) => {
+          const callFeat =
+            callFeaturesById.get(seg.call.id) ?? callFeaturesByNum.get(seg.index + 1);
+          if (callFeat) {
+            if (!isFeatureVisible(callFeat) || !isFeatureLabelEnabled(layer, callFeat)) {
+              return null;
+            }
+          } else if (tract.showCallLabels === false) {
+            return null;
+          }
           const [x1, y1] = project(seg.startLatLng.lng, seg.startLatLng.lat);
           const [x2, y2] = project(seg.endLatLng.lng, seg.endLatLng.lat);
+          const customCallText =
+            callFeat && typeof (callFeat.properties as Record<string, unknown> | null)?._labelText === 'string'
+              ? String((callFeat.properties as Record<string, unknown>)._labelText).trim()
+              : '';
           return {
             index: seg.index,
             lineName: seg.lineName,
-            platLabel: seg.platLabel,
+            platLabel: customCallText || seg.platLabel,
+            color: callFeat ? getEffectiveFeatureColor(layer, callFeat) : layer.color,
             p1: { x: x1, y: y1 },
             p2: { x: x2, y: y2 },
           };
-        }),
+        })
+        .filter((s): s is NonNullable<typeof s> => s !== null);
+
+      deedLayoutInputs.push({
+        tractId: layer.id,
+        tractName: customTractName || tract.name,
+        color: tractColor,
+        showCallLabels: visibleLabeledSegments.length > 0,
+        autoLeaderLabels: tract.autoLeaderLabels !== false,
+        showTractLabel,
+        acres: computed.acres,
+        centroidPx: { x: cx, y: cy },
+        polygonPx,
+        segments: visibleLabeledSegments,
       });
     }
 

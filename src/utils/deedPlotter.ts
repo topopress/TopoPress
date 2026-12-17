@@ -6,6 +6,7 @@ import type {
   GeoJsonFeatureCollection,
   VectorLayer,
 } from '../types/map';
+import { preserveDeedFeatureOverrides } from './vectorFeatureStyles';
 
 // Exact US Survey Foot & historic deed unit conversions (standard in Carlson Survey)
 export const US_SURVEY_FT_TO_METERS = 1200 / 3937; // 0.3048006096012192 m
@@ -579,6 +580,7 @@ export function buildDeedTractGeoJson(computed: ComputedDeedTract): GeoJsonFeatu
       type: 'Feature',
       properties: {
         deedRole: 'call',
+        callId: seg.call.id,
         tractId: tract.id,
         tractName: tract.name,
         lineName: seg.lineName,
@@ -664,10 +666,18 @@ export function buildDeedTractGeoJson(computed: ComputedDeedTract): GeoJsonFeatu
  */
 export function buildDeedVectorLayer(
   tract: DeedTractData,
-  style: { color: string; weight?: number; opacity?: number; visible?: boolean; createdAt?: number }
+  style: {
+    color: string;
+    weight?: number;
+    opacity?: number;
+    visible?: boolean;
+    createdAt?: number;
+    previousGeoJson?: GeoJsonFeatureCollection;
+  }
 ): VectorLayer {
   const computed = computeDeedTract(tract);
-  const geojson = buildDeedTractGeoJson(computed);
+  const rawGeojson = buildDeedTractGeoJson(computed);
+  const geojson = preserveDeedFeatureOverrides(style.previousGeoJson, rawGeojson);
   return {
     id: tract.id,
     name: tract.name,
