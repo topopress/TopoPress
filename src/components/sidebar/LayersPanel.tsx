@@ -751,6 +751,19 @@ export function LayersPanel({
                           <span>Show index elevation labels</span>
                         </label>
                       )}
+                      {layer.kind === 'parcels' && (
+                        <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 pt-0.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={layer.showLabels !== false}
+                            onChange={(e) =>
+                              onUpdateVectorStyle(layer.id, { showLabels: e.target.checked })
+                            }
+                            className="accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                          />
+                          <span>Show owner &amp; acreage labels</span>
+                        </label>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         <button
                           type="button"

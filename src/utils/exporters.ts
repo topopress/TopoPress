@@ -9,6 +9,10 @@ import type {
   RasterOverlay,
   VectorLayer,
 } from '../types/map';
+import {
+  computeDeedPlatLabelLayout,
+  type DeedLabelTractInput,
+} from './deedLabelLayout';
 import { computeDeedTract } from './deedPlotter';
 import { US_SURVEY_FEET_PER_METER } from './dxfExporter';
 import {
@@ -18,6 +22,8 @@ import {
   formatBytes,
   formatCoord,
   getPaperDimensionsIn,
+  isVectorLayerInLegend,
+  isVectorLayerOnPrint,
   lngLatToTileFloat,
   pickImperialScaleBarLength,
   pickOptimalPrintZoom,
@@ -154,6 +160,7 @@ function drawVectorsOnMapRect(
     const allowLayerLabels =
       includeContourLabels && layer.kind === 'contours' && layer.showLabels !== false;
     const labelCandidates: Array<{ x: number; y: number; text: string; angle: number }> = [];
+    const parcelLabelCandidates: Array<{ x: number; y: number; owner: string; acres: string }> = [];
 
     const collectLineLabelCandidates = (
       projectedPts: Array<[number, number]>,
@@ -320,12 +327,20 @@ function drawVectorsOnMapRect(
           geom.type === 'Polygon'
             ? [geom.coordinates as [number, number][][]]
             : (geom.coordinates as [number, number][][][]);
+        let minPx = Infinity;
+        let maxPx = -Infinity;
+        let minPy = Infinity;
+        let maxPy = -Infinity;
         for (const poly of polygons) {
           const outer = poly[0];
           if (!outer || outer.length < 3) continue;
           ctx.beginPath();
           outer.forEach(([lng, lat], idx) => {
             const [px, py] = project(lng, lat);
+            if (px < minPx) minPx = px;
+            if (px > maxPx) maxPx = px;
+            if (py < minPy) minPy = py;
+            if (py > maxPy) maxPy = py;
             if (idx === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           });
@@ -336,82 +351,84 @@ function drawVectorsOnMapRect(
           ctx.restore();
           ctx.stroke();
         }
+
+        if (
+          layer.kind === 'parcels' &&
+          layer.showLabels !== false &&
+          Number.isFinite(minPx) &&
+          Math.max(maxPx - minPx, maxPy - minPy) >= 18 * scaleFactor
+        ) {
+          const rawOwner = typeof props.owner === 'string' ? props.owner.trim() : '';
+          const rawParcelId =
+            props.parcelId !== undefined && props.parcelId !== null
+              ? String(props.parcelId).trim()
+              : typeof props.name === 'string'
+              ? props.name.trim()
+              : '';
+          const ownerShort =
+            rawOwner && rawOwner !== 'Not Listed in Public GIS'
+              ? rawOwner.slice(0, 22)
+              : rawParcelId.slice(0, 18);
+          const rawAcres =
+            typeof props.acreage === 'number'
+              ? props.acreage
+              : props.acreage !== undefined && props.acreage !== null && props.acreage !== ''
+              ? Number(props.acreage)
+              : NaN;
+          const acresStr = Number.isFinite(rawAcres) ? `${rawAcres.toFixed(2)} ac` : '';
+
+          if (ownerShort || acresStr) {
+            parcelLabelCandidates.push({
+              x: (minPx + maxPx) / 2,
+              y: (minPy + maxPy) / 2,
+              owner: ownerShort,
+              acres: acresStr,
+            });
+          }
+        }
       }
     }
 
-    // Draw recorded-plat bearing/distance call labels & tract centroid label for Deed layers
-    if (layer.kind === 'deed' && layer.meta?.deedTract) {
-      const tract = layer.meta.deedTract;
-      const computed = computeDeedTract(tract);
-      const [cx, cy] = project(computed.centroidLatLng.lng, computed.centroidLatLng.lat);
-      const callFontPx = Math.max(8, Math.round(9.5 * scaleFactor * 10) / 10);
+    // Draw de-cluttered saved parcel owner & acreage labels above polygon strokes
+    if (parcelLabelCandidates.length > 0) {
+      const placedParcelLabels: Array<{ x: number; y: number }> = [];
+      const minSpacing = 70 * scaleFactor;
+      const ownerPx = Math.max(8, Math.round(9.5 * scaleFactor * 10) / 10);
+      const acresPx = Math.max(7.2, Math.round(8.5 * scaleFactor * 10) / 10);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.strokeStyle = 'rgba(255,255,255,0.96)';
+      ctx.fillStyle = '#1e293b';
 
-      if (tract.showCallLabels !== false) {
-        ctx.save();
-        ctx.font = `700 ${callFontPx}px "IBM Plex Mono", monospace`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
-        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-        ctx.fillStyle = layer.color;
-
-        for (const seg of computed.segments) {
-          const [x1, y1] = project(seg.startLatLng.lng, seg.startLatLng.lat);
-          const [x2, y2] = project(seg.endLatLng.lng, seg.endLatLng.lat);
-          const dx = x2 - x1;
-          const dy = y2 - y1;
-          const segPx = Math.hypot(dx, dy);
-          if (segPx < 24 * scaleFactor) continue;
-
-          let angle = Math.atan2(dy, dx);
-          if (angle > Math.PI / 2) angle -= Math.PI;
-          if (angle < -Math.PI / 2) angle += Math.PI;
-
-          const mx = (x1 + x2) / 2;
-          const my = (y1 + y2) / 2;
-          let nx = -dy / segPx;
-          let ny = dx / segPx;
-          if (computed.segments.length >= 3) {
-            if (nx * (mx - cx) + ny * (my - cy) < 0) {
-              nx = -nx;
-              ny = -ny;
-            }
-          }
-          const off = 9.5 * scaleFactor;
-          const lx = mx + nx * off;
-          const ly = my + ny * off;
-
-          ctx.save();
-          ctx.translate(lx, ly);
-          ctx.rotate(angle);
-          ctx.strokeText(seg.platLabel, 0, 0);
-          ctx.fillText(seg.platLabel, 0, 0);
-          ctx.restore();
+      for (const lbl of parcelLabelCandidates) {
+        if (placedParcelLabels.some((p) => Math.hypot(p.x - lbl.x, p.y - lbl.y) < minSpacing)) {
+          continue;
         }
-        ctx.restore();
+        placedParcelLabels.push({ x: lbl.x, y: lbl.y });
+        if (lbl.owner && lbl.acres) {
+          ctx.font = `600 ${ownerPx}px "DM Sans", sans-serif`;
+          ctx.lineWidth = Math.max(2.4, 2.8 * scaleFactor);
+          ctx.strokeText(lbl.owner, lbl.x, lbl.y - acresPx * 0.65);
+          ctx.fillText(lbl.owner, lbl.x, lbl.y - acresPx * 0.65);
+
+          ctx.font = `600 ${acresPx}px "IBM Plex Mono", monospace`;
+          ctx.lineWidth = Math.max(2.2, 2.5 * scaleFactor);
+          ctx.strokeText(lbl.acres, lbl.x, lbl.y + ownerPx * 0.58);
+          ctx.fillText(lbl.acres, lbl.x, lbl.y + ownerPx * 0.58);
+        } else if (lbl.owner) {
+          ctx.font = `600 ${ownerPx}px "DM Sans", sans-serif`;
+          ctx.lineWidth = Math.max(2.4, 2.8 * scaleFactor);
+          ctx.strokeText(lbl.owner, lbl.x, lbl.y);
+          ctx.fillText(lbl.owner, lbl.x, lbl.y);
+        } else if (lbl.acres) {
+          ctx.font = `600 ${acresPx}px "IBM Plex Mono", monospace`;
+          ctx.lineWidth = Math.max(2.2, 2.5 * scaleFactor);
+          ctx.strokeText(lbl.acres, lbl.x, lbl.y);
+          ctx.fillText(lbl.acres, lbl.x, lbl.y);
+        }
       }
-
-      if (tract.showTractLabel !== false && computed.segments.length >= 3) {
-        const titlePx = Math.max(9.5, Math.round(11 * scaleFactor * 10) / 10);
-        const subPx = Math.max(8.5, Math.round(9.5 * scaleFactor * 10) / 10);
-        ctx.save();
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.strokeStyle = 'rgba(255,255,255,0.96)';
-        ctx.fillStyle = layer.color;
-
-        ctx.font = `700 ${titlePx}px "Plus Jakarta Sans", sans-serif`;
-        ctx.lineWidth = Math.max(3, 3.6 * scaleFactor);
-        ctx.strokeText(tract.name, cx, cy - subPx * 0.65);
-        ctx.fillText(tract.name, cx, cy - subPx * 0.65);
-
-        ctx.font = `600 ${subPx}px "IBM Plex Mono", monospace`;
-        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
-        const acLabel = `${computed.acres.toFixed(2)} Acres`;
-        ctx.strokeText(acLabel, cx, cy + subPx * 0.7);
-        ctx.fillText(acLabel, cx, cy + subPx * 0.7);
-        ctx.restore();
-      }
+      ctx.restore();
     }
 
     // Draw de-cluttered contour elevation labels
@@ -433,6 +450,165 @@ function drawVectorsOnMapRect(
         ctx.strokeStyle = 'rgba(255,255,255,0.92)';
         ctx.strokeText(lbl.text, 0, 0);
         ctx.fillStyle = layer.color;
+        ctx.fillText(lbl.text, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // Draw collision-free recorded-plat call labels (with automatic leaders/pointers) & tract labels across all visible deed layers
+  const visibleDeedLayers = vectorLayers.filter(
+    (l) => l.visible && l.kind === 'deed' && Boolean(l.meta?.deedTract)
+  );
+  if (visibleDeedLayers.length > 0) {
+    const callFontPx = Math.max(8, Math.round(9.5 * scaleFactor * 10) / 10);
+    const deedLayoutInputs: DeedLabelTractInput[] = [];
+
+    for (const layer of visibleDeedLayers) {
+      const tract = layer.meta?.deedTract;
+      if (!tract) continue;
+      const computed = computeDeedTract(tract);
+      const [cx, cy] = project(computed.centroidLatLng.lng, computed.centroidLatLng.lat);
+      const polygonPx = computed.verticesLatLng.map((v) => {
+        const [vx, vy] = project(v.lng, v.lat);
+        return { x: vx, y: vy };
+      });
+      deedLayoutInputs.push({
+        tractId: layer.id,
+        tractName: tract.name,
+        color: layer.color,
+        showCallLabels: tract.showCallLabels !== false,
+        autoLeaderLabels: tract.autoLeaderLabels !== false,
+        showTractLabel: tract.showTractLabel !== false,
+        acres: computed.acres,
+        centroidPx: { x: cx, y: cy },
+        polygonPx,
+        segments: computed.segments.map((seg) => {
+          const [x1, y1] = project(seg.startLatLng.lng, seg.startLatLng.lat);
+          const [x2, y2] = project(seg.endLatLng.lng, seg.endLatLng.lat);
+          return {
+            index: seg.index,
+            lineName: seg.lineName,
+            platLabel: seg.platLabel,
+            p1: { x: x1, y: y1 },
+            p2: { x: x2, y: y2 },
+          };
+        }),
+      });
+    }
+
+    ctx.save();
+    ctx.font = `700 ${callFontPx}px "IBM Plex Mono", monospace`;
+    const deedLayout = computeDeedPlatLabelLayout(deedLayoutInputs, {
+      fontSizePx: callFontPx,
+      scaleFactor,
+      measureText: (txt, px) => {
+        ctx.font = `700 ${px}px "IBM Plex Mono", monospace`;
+        return ctx.measureText(txt).width;
+      },
+    });
+
+    // 1. Tract Name & Acreage centroid labels
+    for (const tLbl of deedLayout.tractLabels) {
+      const titlePx = Math.max(9.5, Math.round(11 * scaleFactor * 10) / 10);
+      const subPx = Math.max(8.5, Math.round(9.5 * scaleFactor * 10) / 10);
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.strokeStyle = 'rgba(255,255,255,0.96)';
+      ctx.fillStyle = tLbl.color;
+
+      ctx.font = `700 ${titlePx}px "Plus Jakarta Sans", sans-serif`;
+      ctx.lineWidth = Math.max(3, 3.6 * scaleFactor);
+      ctx.strokeText(tLbl.name, tLbl.x, tLbl.y - subPx * 0.65);
+      ctx.fillText(tLbl.name, tLbl.x, tLbl.y - subPx * 0.65);
+
+      ctx.font = `600 ${subPx}px "IBM Plex Mono", monospace`;
+      ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
+      ctx.strokeText(tLbl.acreageText, tLbl.x, tLbl.y + subPx * 0.7);
+      ctx.fillText(tLbl.acreageText, tLbl.x, tLbl.y + subPx * 0.7);
+      ctx.restore();
+    }
+
+    // 2. Call labels (inline parallel + leader/pointer callouts)
+    for (const lbl of deedLayout.callLabels) {
+      if (lbl.mode === 'leader' && lbl.leader) {
+        const { anchorX, anchorY, elbowX, elbowY, landingX, landingY, arrowDirX, arrowDirY } =
+          lbl.leader;
+
+        // White haloed leader shaft + horizontal landing
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        ctx.moveTo(anchorX, anchorY);
+        ctx.lineTo(elbowX, elbowY);
+        ctx.lineTo(landingX, landingY);
+        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
+        ctx.stroke();
+
+        ctx.strokeStyle = lbl.color;
+        ctx.lineWidth = Math.max(1.0, 1.25 * scaleFactor);
+        ctx.stroke();
+
+        // Filled pointer arrowhead touching the segment midpoint
+        const headLen = 7.2 * scaleFactor;
+        const headHalfW = 3.0 * scaleFactor;
+        const baseX = anchorX - arrowDirX * headLen;
+        const baseY = anchorY - arrowDirY * headLen;
+        const perpX = -arrowDirY;
+        const perpY = arrowDirX;
+
+        ctx.beginPath();
+        ctx.moveTo(anchorX, anchorY);
+        ctx.lineTo(baseX + perpX * headHalfW, baseY + perpY * headHalfW);
+        ctx.lineTo(baseX - perpX * headHalfW, baseY - perpY * headHalfW);
+        ctx.closePath();
+        ctx.fillStyle = lbl.color;
+        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+        ctx.lineWidth = Math.max(0.8, 0.9 * scaleFactor);
+        ctx.stroke();
+        ctx.fill();
+
+        // Crisp callout badge box + horizontal text
+        ctx.font = `700 ${callFontPx}px "IBM Plex Mono", monospace`;
+        const measuredW = ctx.measureText(lbl.text).width;
+        const padH = 4.5 * scaleFactor;
+        const padV = 2.4 * scaleFactor;
+        const boxW = measuredW + padH * 2;
+        const boxH = callFontPx * 1.25 + padV * 2;
+        const boxX = lbl.align === 'right' ? lbl.labelX - boxW : lbl.labelX;
+        const boxY = lbl.labelY - boxH / 2;
+        const radius = 2.5 * scaleFactor;
+
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, boxW, boxH, radius);
+        ctx.fillStyle = 'rgba(255,255,255,0.93)';
+        ctx.fill();
+        ctx.strokeStyle = lbl.color;
+        ctx.lineWidth = Math.max(0.85, 1.0 * scaleFactor);
+        ctx.stroke();
+
+        ctx.textAlign = lbl.align === 'right' ? 'right' : 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = lbl.color;
+        const textX = lbl.align === 'right' ? lbl.labelX - padH : lbl.labelX + padH;
+        ctx.fillText(lbl.text, textX, lbl.labelY);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.font = `700 ${callFontPx}px "IBM Plex Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = Math.max(2.6, 3.2 * scaleFactor);
+        ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+        ctx.fillStyle = lbl.color;
+        ctx.translate(lbl.labelX, lbl.labelY);
+        ctx.rotate(lbl.angleRad);
+        ctx.strokeText(lbl.text, 0, 0);
         ctx.fillText(lbl.text, 0, 0);
         ctx.restore();
       }
@@ -593,11 +769,14 @@ export async function renderPrintSheetCanvas(
     }
   }
 
-  // Draw visible vector & USGS 3DEP contour layers
+  // Draw selected vector & USGS 3DEP contour layers for print
   onProgress?.(86, 'Rendering vector & contour overlays...');
+  const printVectors = vectorLayers
+    .filter((v) => isVectorLayerOnPrint(v, config))
+    .map((v) => ({ ...v, visible: true }));
   drawVectorsOnMapRect(
     ctx,
-    vectorLayers,
+    printVectors,
     bounds,
     mapX,
     mapY,
@@ -1078,14 +1257,14 @@ export async function renderPrintSheetCanvas(
     ctx.textAlign = 'right';
     ctx.textBaseline = 'alphabetic';
     ctx.fillStyle = '#0f172a';
-    ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.font = `600 ${Math.round(9.8 * scaleFactor)}px "IBM Plex Mono", monospace`;
     const mLine1W = ctx.measureText(marginaliaLine1).width;
-    ctx.fillText(marginaliaLine1, headerRightX, mapY - 21 * scaleFactor);
+    ctx.fillText(marginaliaLine1, headerRightX, mapY - 25 * scaleFactor);
 
     ctx.fillStyle = '#64748b';
-    ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
+    ctx.font = `400 ${Math.round(8.8 * scaleFactor)}px "DM Sans", sans-serif`;
     const mLine2W = ctx.measureText(marginaliaLine2).width;
-    ctx.fillText(marginaliaLine2, headerRightX, mapY - 9 * scaleFactor);
+    ctx.fillText(marginaliaLine2, headerRightX, mapY - 10 * scaleFactor);
     ctx.restore();
 
     headerRightAvailableX = headerRightX - Math.max(mLine1W, mLine2W) - 16 * scaleFactor;
@@ -1096,23 +1275,25 @@ export async function renderPrintSheetCanvas(
   const cleanSubtitle = config.subtitle.trim();
   if (cleanTitle || cleanSubtitle) {
     ctx.save();
-    const titleFont = `700 ${Math.round(16 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
-    const subFont = `400 ${Math.round(9.5 * scaleFactor)}px "DM Sans", sans-serif`;
+    const titleFont = `700 ${Math.round(19 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
+    const subFont = `400 ${Math.round(11.5 * scaleFactor)}px "DM Sans", sans-serif`;
 
     if (titlePos === 'map-corner') {
       ctx.font = titleFont;
       const titleW = cleanTitle ? ctx.measureText(cleanTitle).width : 0;
       ctx.font = subFont;
       const subW = cleanSubtitle ? ctx.measureText(cleanSubtitle).width : 0;
-      const padX = 12 * scaleFactor;
-      const padY = 9 * scaleFactor;
-      const boxW = Math.min(mapW * 0.65, Math.max(titleW, subW) + padX * 2);
-      const lineGap = cleanTitle && cleanSubtitle ? 15 * scaleFactor : 0;
+      const padX = 13 * scaleFactor;
+      const padY = 10 * scaleFactor;
+      const boxW = Math.min(mapW * 0.68, Math.max(titleW, subW) + padX * 2);
+      const titleLineH = 21 * scaleFactor;
+      const subLineH = 13.5 * scaleFactor;
+      const lineGap = cleanTitle && cleanSubtitle ? 5 * scaleFactor : 0;
       const boxH =
         padY * 2 +
-        (cleanTitle ? 17 * scaleFactor : 0) +
-        (cleanSubtitle ? 11 * scaleFactor : 0) +
-        (cleanTitle && cleanSubtitle ? 4 * scaleFactor : 0);
+        (cleanTitle ? titleLineH : 0) +
+        (cleanSubtitle ? subLineH : 0) +
+        lineGap;
       const inset = 12 * scaleFactor;
       const bx = mapX + inset;
       const by = mapY + inset;
@@ -1130,7 +1311,7 @@ export async function renderPrintSheetCanvas(
         ctx.fillStyle = '#0f172a';
         ctx.font = titleFont;
         ctx.fillText(cleanTitle, bx + padX, ty, boxW - padX * 2);
-        ty += lineGap + 6 * scaleFactor;
+        ty += titleLineH + lineGap;
       }
       if (cleanSubtitle) {
         ctx.fillStyle = '#475569';
@@ -1155,12 +1336,12 @@ export async function renderPrintSheetCanvas(
       if (cleanTitle) {
         ctx.fillStyle = '#0f172a';
         ctx.font = titleFont;
-        ctx.fillText(cleanTitle, tx, mapY - (cleanSubtitle ? 22 : 12) * scaleFactor);
+        ctx.fillText(cleanTitle, tx, mapY - (cleanSubtitle ? 27 : 13) * scaleFactor);
       }
       if (cleanSubtitle) {
         ctx.fillStyle = '#475569';
         ctx.font = subFont;
-        ctx.fillText(cleanSubtitle, tx, mapY - 9 * scaleFactor);
+        ctx.fillText(cleanSubtitle, tx, mapY - 10 * scaleFactor);
       }
     }
     ctx.restore();
@@ -1168,7 +1349,7 @@ export async function renderPrintSheetCanvas(
 
   // Footer Marginalia (Scale Bar, North Arrow, Projection Metadata, Legend)
   const footerTop = mapY + mapH + (config.showGraticule ? 21 * scaleFactor : 10 * scaleFactor);
-  const northArrowReserve = config.showNorthArrow ? 42 * scaleFactor : 0;
+  const northArrowReserve = config.showNorthArrow ? 44 * scaleFactor : 0;
 
   // Calibrated Scale Bar in selected display unit system (shifts right if marginalia is footer-left)
   if (config.showScaleBar) {
@@ -1181,7 +1362,7 @@ export async function renderPrintSheetCanvas(
       : pickScaleBarLength(maxGroundMeters);
 
     const barPx = (chosen.meters / (0.0254 * config.scaleDenominator)) * effectiveDpi;
-    const barH = 6.5 * scaleFactor;
+    const barH = 7 * scaleFactor;
     const segments = 4;
     const barStartX =
       marginaliaPos === 'footer-left'
@@ -1196,36 +1377,36 @@ export async function renderPrintSheetCanvas(
         })}`
       : '';
 
-    ctx.font = `600 ${Math.round(7.5 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.font = `600 ${Math.round(9 * scaleFactor)}px "IBM Plex Mono", monospace`;
     ctx.fillStyle = '#0f172a';
     ctx.textBaseline = 'bottom';
     ctx.textAlign = 'left';
-    ctx.fillText('0', barStartX, footerTop + 9 * scaleFactor);
+    ctx.fillText('0', barStartX, footerTop + 10.5 * scaleFactor);
     if (halfLabel) {
       ctx.textAlign = 'center';
-      ctx.fillText(halfLabel, barStartX + barPx / 2, footerTop + 9 * scaleFactor);
+      ctx.fillText(halfLabel, barStartX + barPx / 2, footerTop + 10.5 * scaleFactor);
     }
     ctx.textAlign = 'right';
-    ctx.fillText(chosen.label, barStartX + barPx, footerTop + 9 * scaleFactor);
+    ctx.fillText(chosen.label, barStartX + barPx, footerTop + 10.5 * scaleFactor);
 
     for (let s = 0; s < segments; s++) {
       const sx = barStartX + (s / segments) * barPx;
       const sw = barPx / segments;
       ctx.fillStyle = s % 2 === 0 ? '#0f172a' : '#ffffff';
-      ctx.fillRect(sx, footerTop + 11 * scaleFactor, sw, barH);
+      ctx.fillRect(sx, footerTop + 12.5 * scaleFactor, sw, barH);
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 0.85 * scaleFactor;
-      ctx.strokeRect(sx, footerTop + 11 * scaleFactor, sw, barH);
+      ctx.strokeRect(sx, footerTop + 12.5 * scaleFactor, sw, barH);
     }
 
     ctx.fillStyle = '#475569';
-    ctx.font = `500 ${Math.round(7 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.font = `500 ${Math.round(8.5 * scaleFactor)}px "IBM Plex Mono", monospace`;
     ctx.textAlign = marginaliaPos === 'footer-left' ? 'right' : 'left';
     ctx.textBaseline = 'top';
     ctx.fillText(
       `${verbalScale} (${isImperial ? 'Imperial' : 'Metric'})`,
       marginaliaPos === 'footer-left' ? barStartX + barPx : barStartX,
-      footerTop + 11 * scaleFactor + barH + 3.5 * scaleFactor
+      footerTop + 12.5 * scaleFactor + barH + 4 * scaleFactor
     );
     ctx.restore();
   }
@@ -1250,48 +1431,93 @@ export async function renderPrintSheetCanvas(
     ctx.textAlign = footerAlign;
     ctx.textBaseline = 'top';
     ctx.fillStyle = '#0f172a';
-    ctx.font = `600 ${Math.round(8.2 * scaleFactor)}px "IBM Plex Mono", monospace`;
-    ctx.fillText(marginaliaLine1, footerMarginaliaX, footerTop + 4 * scaleFactor);
+    ctx.font = `600 ${Math.round(9.8 * scaleFactor)}px "IBM Plex Mono", monospace`;
+    ctx.fillText(marginaliaLine1, footerMarginaliaX, footerTop + 3 * scaleFactor);
 
     ctx.fillStyle = '#64748b';
-    ctx.font = `400 ${Math.round(7.4 * scaleFactor)}px "DM Sans", sans-serif`;
-    ctx.fillText(marginaliaLine2, footerMarginaliaX, footerTop + 17 * scaleFactor);
+    ctx.font = `400 ${Math.round(8.8 * scaleFactor)}px "DM Sans", sans-serif`;
+    ctx.fillText(marginaliaLine2, footerMarginaliaX, footerTop + 17.5 * scaleFactor);
   }
 
   if (config.showLegend) {
-    const activeVecs = vectorLayers.filter((v) => v.visible).slice(0, 4);
-    if (activeVecs.length > 0) {
-      let totalW = 0;
-      ctx.font = `500 ${Math.round(7.5 * scaleFactor)}px "DM Sans", sans-serif`;
-      const items = activeVecs.map((v) => {
-        const w = ctx.measureText(v.name).width + 24 * scaleFactor;
-        totalW += w;
-        return { layer: v, w };
+    const legendVecs = vectorLayers.filter((v) => isVectorLayerInLegend(v, config));
+    if (legendVecs.length > 0) {
+      ctx.font = `500 ${Math.round(9 * scaleFactor)}px "DM Sans", sans-serif`;
+      const swatchW = 14 * scaleFactor;
+      const swatchGap = 5 * scaleFactor;
+      const itemGap = 14 * scaleFactor;
+      const maxRowW = Math.max(140 * scaleFactor, mapW - northArrowReserve - 12 * scaleFactor);
+
+      const measured = legendVecs.map((layer) => {
+        const textW = ctx.measureText(layer.name).width;
+        const hasPolygon = layer.geojson.features.some(
+          (f) => f.geometry?.type === 'Polygon' || f.geometry?.type === 'MultiPolygon'
+        );
+        return {
+          layer,
+          hasPolygon,
+          contentW: swatchW + swatchGap + textW,
+        };
       });
-      const legendStartX =
-        marginaliaPos === 'footer-left'
-          ? mapX
-          : marginaliaPos === 'footer-right'
-          ? mapX + mapW - northArrowReserve - totalW
-          : centerX - totalW / 2;
-      let curX = legendStartX;
-      const ly =
+
+      // Wrap legend items cleanly into rows so all selected layers fit without truncation
+      const rows: Array<{ items: typeof measured; width: number }> = [];
+      for (const item of measured) {
+        const current = rows[rows.length - 1];
+        if (!current) {
+          rows.push({ items: [item], width: item.contentW });
+        } else if (current.width + itemGap + item.contentW <= maxRowW) {
+          current.items.push(item);
+          current.width += itemGap + item.contentW;
+        } else {
+          rows.push({ items: [item], width: item.contentW });
+        }
+      }
+
+      const baseLy =
         marginaliaPos === 'header-right'
           ? footerTop + 12 * scaleFactor
-          : footerTop + 31 * scaleFactor;
+          : footerTop + 33 * scaleFactor;
+      const rowStep = 13.5 * scaleFactor;
       ctx.textBaseline = 'top';
-      for (const item of items) {
-        ctx.strokeStyle = item.layer.color;
-        ctx.lineWidth = 2.2 * scaleFactor;
-        ctx.beginPath();
-        ctx.moveTo(curX, ly + 4 * scaleFactor);
-        ctx.lineTo(curX + 12 * scaleFactor, ly + 4 * scaleFactor);
-        ctx.stroke();
-        ctx.fillStyle = '#334155';
-        ctx.textAlign = 'left';
-        ctx.fillText(item.layer.name, curX + 16 * scaleFactor, ly);
-        curX += item.w;
-      }
+
+      rows.forEach((row, rowIdx) => {
+        const ly = baseLy + rowIdx * rowStep;
+        let curX =
+          marginaliaPos === 'footer-left'
+            ? mapX
+            : marginaliaPos === 'footer-right'
+            ? mapX + mapW - northArrowReserve - row.width
+            : centerX - row.width / 2;
+        curX = Math.max(mapX, Math.min(mapX + mapW - northArrowReserve - row.width, curX));
+
+        for (const item of row.items) {
+          if (item.hasPolygon) {
+            const boxH = 7 * scaleFactor;
+            const boxY = ly + 1.5 * scaleFactor;
+            ctx.save();
+            ctx.fillStyle = item.layer.color;
+            ctx.globalAlpha = Math.max(0.18, Math.min(0.35, (item.layer.opacity || 0.85) * 0.28));
+            ctx.fillRect(curX, boxY, swatchW, boxH);
+            ctx.restore();
+            ctx.strokeStyle = item.layer.color;
+            ctx.lineWidth = 1.6 * scaleFactor;
+            ctx.strokeRect(curX, boxY, swatchW, boxH);
+          } else {
+            ctx.strokeStyle = item.layer.color;
+            ctx.lineWidth = 2.4 * scaleFactor;
+            ctx.beginPath();
+            ctx.moveTo(curX, ly + 5 * scaleFactor);
+            ctx.lineTo(curX + swatchW, ly + 5 * scaleFactor);
+            ctx.stroke();
+          }
+
+          ctx.fillStyle = '#334155';
+          ctx.textAlign = 'left';
+          ctx.fillText(item.layer.name, curX + swatchW + swatchGap, ly);
+          curX += item.contentW + itemGap;
+        }
+      });
     }
   }
   ctx.restore();
@@ -1300,9 +1526,9 @@ export async function renderPrintSheetCanvas(
   if (config.showNorthArrow) {
     ctx.save();
     const nx = mapX + mapW - 18 * scaleFactor;
-    const ny = footerTop + 20 * scaleFactor;
-    const h = 15 * scaleFactor;
-    const w = 6 * scaleFactor;
+    const ny = footerTop + 22 * scaleFactor;
+    const h = 15.5 * scaleFactor;
+    const w = 6.2 * scaleFactor;
 
     ctx.beginPath();
     ctx.moveTo(nx, ny - h);
@@ -1324,7 +1550,7 @@ export async function renderPrintSheetCanvas(
     ctx.stroke();
 
     ctx.fillStyle = '#0f172a';
-    ctx.font = `700 ${Math.round(8.5 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.font = `700 ${Math.round(10 * scaleFactor)}px "Plus Jakarta Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.fillText('N', nx, ny - h - 2 * scaleFactor);

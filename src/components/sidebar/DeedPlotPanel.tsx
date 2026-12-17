@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FileSpreadsheet,
   Magnet,
   MapPin,
   Move,
@@ -61,6 +62,7 @@ interface DeedPlotPanelProps {
   onExportGeoJson: (layer: VectorLayer) => void;
   onExportKml: (layer: VectorLayer) => void;
   onExportDxf: (layer: VectorLayer) => void;
+  onExportExcel: (layer: VectorLayer) => void;
 }
 
 const UNIT_OPTIONS: Array<{ id: DeedDistanceUnit; label: string; short: string }> = [
@@ -90,6 +92,7 @@ export function DeedPlotPanel({
   onExportGeoJson,
   onExportKml,
   onExportDxf,
+  onExportExcel,
 }: DeedPlotPanelProps) {
   const activeLayer = useMemo(
     () => deedLayers.find((l) => l.id === activeTractId) ?? deedLayers[0] ?? null,
@@ -554,6 +557,23 @@ export function DeedPlotPanel({
               <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
+                  disabled={!activeTract.showCallLabels}
+                  checked={activeTract.autoLeaderLabels !== false}
+                  onChange={(e) =>
+                    onUpdateTractData(activeTract.id, (prev) => ({
+                      ...prev,
+                      autoLeaderLabels: e.target.checked,
+                    }))
+                  }
+                  className="rounded border-slate-300 dark:border-slate-600 text-blue-600 disabled:opacity-40"
+                />
+                <span className={!activeTract.showCallLabels ? 'opacity-50' : ''}>
+                  Auto leaders on overlap
+                </span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
                   checked={activeTract.showTractLabel}
                   onChange={(e) =>
                     onUpdateTractData(activeTract.id, (prev) => ({
@@ -670,6 +690,17 @@ export function DeedPlotPanel({
               </button>
 
               <div className="flex items-center gap-2.5">
+                {computed.segments.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onExportExcel(activeLayer)}
+                    title="Export line table as Excel (.xlsx)"
+                    className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium hover:underline cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3 h-3" />
+                    <span>Excel</span>
+                  </button>
+                )}
                 {computed.segments.length >= 2 &&
                   computed.closingBearing &&
                   computed.closureErrorFeet > 0.05 && (
@@ -677,7 +708,7 @@ export function DeedPlotPanel({
                       type="button"
                       onClick={handleCloseToPob}
                       title={`Append closing call: ${computed.closingBearing.qddmmss}`}
-                      className="text-emerald-700 dark:text-emerald-400 font-medium hover:underline cursor-pointer"
+                      className="text-blue-700 dark:text-blue-400 font-medium hover:underline cursor-pointer"
                     >
                       Close to POB
                     </button>
@@ -1116,12 +1147,12 @@ export function DeedPlotPanel({
                 Also shown in Print Layout
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 disabled={computed.segments.length === 0}
                 onClick={() => onExportGeoJson(activeLayer)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 border border-slate-300 dark:border-slate-700 rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 border border-slate-300 dark:border-slate-700 rounded-md transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>GeoJSON</span>
@@ -1130,7 +1161,7 @@ export function DeedPlotPanel({
                 type="button"
                 disabled={computed.segments.length === 0}
                 onClick={() => onExportKml(activeLayer)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 border border-slate-300 dark:border-slate-700 rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 border border-slate-300 dark:border-slate-700 rounded-md transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>KML</span>
@@ -1139,10 +1170,19 @@ export function DeedPlotPanel({
                 type="button"
                 disabled={computed.segments.length === 0}
                 onClick={() => onExportDxf(activeLayer)}
-                className="inline-flex items-center justify-center gap-1 px-2 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer"
               >
                 <FileCode2 className="w-3.5 h-3.5" />
                 <span>DXF</span>
+              </button>
+              <button
+                type="button"
+                disabled={computed.segments.length === 0}
+                onClick={() => onExportExcel(activeLayer)}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-40 rounded-md transition-colors cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Excel (.xlsx)</span>
               </button>
             </div>
           </section>

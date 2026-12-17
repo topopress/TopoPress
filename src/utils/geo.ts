@@ -131,8 +131,13 @@ export function getPaperDimensionsIn(config: PrintLayoutConfig): {
 
   const margin = Math.max(0.25, Math.min(2, config.marginIn));
   const hasHeaderLogo = Boolean(config.showLogo && config.logoDataUrl && config.logoPosition !== 'map-corner');
-  const headerIn = hasHeaderLogo ? 0.68 : config.title.trim() ? 0.58 : 0.18;
-  const footerIn = 0.74;
+  const hasHeaderText = Boolean(
+    config.title.trim() ||
+      config.subtitle.trim() ||
+      config.marginaliaPosition === 'header-right'
+  );
+  const headerIn = hasHeaderLogo ? 0.74 : hasHeaderText ? 0.64 : 0.18;
+  const footerIn = 0.86;
 
   const mapWidthIn = Math.max(1.5, paperWidthIn - margin * 2);
   const mapHeightIn = Math.max(1.5, paperHeightIn - margin * 2 - headerIn - footerIn);
@@ -308,4 +313,21 @@ export function pickImperialScaleBarLength(groundMetersMax: number): {
     if (c.meters <= groundMetersMax) chosen = c;
   }
   return chosen;
+}
+
+export function isVectorLayerOnPrint(
+  layer: { id: string; visible: boolean },
+  config: PrintLayoutConfig
+): boolean {
+  const override = config.printLayerVisibility?.[layer.id];
+  return override !== undefined ? override : layer.visible;
+}
+
+export function isVectorLayerInLegend(
+  layer: { id: string; visible: boolean },
+  config: PrintLayoutConfig
+): boolean {
+  const override = config.legendLayerVisibility?.[layer.id];
+  if (override !== undefined) return override;
+  return isVectorLayerOnPrint(layer, config);
 }

@@ -27,6 +27,10 @@ import type {
   RasterOverlay,
   VectorLayer,
 } from '../types/map';
+import {
+  computeDeedPlatLabelLayout,
+  type DeedLabelTractInput,
+} from '../utils/deedLabelLayout';
 import { computeDeedTract } from '../utils/deedPlotter';
 import { US_SURVEY_FEET_PER_METER } from '../utils/dxfExporter';
 import {
@@ -446,104 +450,198 @@ function rebuildDeedPlatLabels(
   const zoom = map.getZoom();
   const fontSize = Math.round(Math.max(9, Math.min(12.5, 8.5 + (zoom - 13) * 0.65)) * 10) / 10;
 
+  // Build projected screen-space inputs for ALL visible deed tracts together so adjacent tracts never collide
+  const tractEntries: Array<{
+    layer: VectorLayer;
+    tract: NonNullable<NonNullable<VectorLayer['meta']>['deedTract']>;
+    computed: ReturnType<typeof computeDeedTract>;
+    safeColor: string;
+    isActive: boolean;
+  }> = [];
+
+  const layoutInputs: DeedLabelTractInput[] = [];
+
   for (const layer of deedLayers) {
     const tract = layer.meta?.deedTract;
     if (!tract) continue;
     const computed = computeDeedTract(tract);
     const safeColor = /^#[0-9a-fA-F]{3,8}$/.test(layer.color) ? layer.color : '#dc2626';
     const isActive = layer.id === activeDeedTractId;
+    tractEntries.push({ layer, tract, computed, safeColor, isActive });
+
     const centroidPt = map.latLngToLayerPoint([
       computed.centroidLatLng.lat,
       computed.centroidLatLng.lng,
     ]);
+    const polygonPx = computed.verticesLatLng.map((v) => {
+      const pt = map.latLngToLayerPoint([v.lat, v.lng]);
+      return { x: pt.x, y: pt.y };
+    });
 
-    // 1. Recorded-plat Bearing & Distance labels aligned parallel to every call line
-    if (tract.showCallLabels !== false) {
-      for (const seg of computed.segments) {
+    layoutInputs.push({
+      tractId: layer.id,
+      tractName: tract.name,
+      color: safeColor,
+      showCallLabels: tract.showCallLabels !== false,
+      autoLeaderLabels: tract.autoLeaderLabels !== false,
+      showTractLabel: tract.showTractLabel !== false,
+      acres: computed.acres,
+      centroidPx: { x: centroidPt.x, y: centroidPt.y },
+      polygonPx,
+      segments: computed.segments.map((seg) => {
         const p1 = map.latLngToLayerPoint([seg.startLatLng.lat, seg.startLatLng.lng]);
         const p2 = map.latLngToLayerPoint([seg.endLatLng.lat, seg.endLatLng.lng]);
-        const dx = p2.x - p1.x;
-        const dy = p2.y - p1.y;
-        const segPx = Math.hypot(dx, dy);
-        if (segPx < 30) continue;
+        return {
+          index: seg.index,
+          lineName: seg.lineName,
+          platLabel: seg.platLabel,
+          p1: { x: p1.x, y: p1.y },
+          p2: { x: p2.x, y: p2.y },
+        };
+      }),
+    });
+  }
 
-        let angleDeg = (Math.atan2(dy, dx) * 180) / Math.PI;
-        if (angleDeg > 90) angleDeg -= 180;
-        if (angleDeg < -90) angleDeg += 180;
+  const layout = computeDeedPlatLabelLayout(layoutInputs, {
+    fontSizePx: fontSize,
+    scaleFactor: 1,
+  });
 
-        // Midpoint pushed slightly perpendicular outward from the tract centroid
-        const mx = (p1.x + p2.x) / 2;
-        const my = (p1.y + p2.y) / 2;
-        let nx = -dy / segPx;
-        let ny = dx / segPx;
-        if (computed.segments.length >= 3) {
-          const outX = mx - centroidPt.x;
-          const outY = my - centroidPt.y;
-          if (nx * outX + ny * outY < 0) {
-            nx = -nx;
-            ny = -ny;
-          }
-        }
-        const offsetPx = 10;
-        const labelLatLng = map.layerPointToLatLng(
-          L.point(mx + nx * offsetPx, my + ny * offsetPx)
-        );
+  // 1. Render call labels (both inline parallel and automatic leader/pointer callouts)
+  for (const lbl of layout.callLabels) {
+    if (lbl.mode === 'leader' && lbl.leader) {
+      const { anchorX, anchorY, elbowX, elbowY, landingX, landingY, arrowDirX, arrowDirY } =
+        lbl.leader;
 
-        const el = document.createElement('span');
-        el.className = 'deed-call-label-text';
-        el.textContent = seg.platLabel;
-        el.style.color = safeColor;
-        el.style.fontSize = `${fontSize}px`;
-        el.style.transform = `translate(-50%, -50%) rotate(${angleDeg.toFixed(1)}deg)`;
+      const anchorLatLng = map.layerPointToLatLng(L.point(anchorX, anchorY));
+      const elbowLatLng = map.layerPointToLatLng(L.point(elbowX, elbowY));
+      const landingLatLng = map.layerPointToLatLng(L.point(landingX, landingY));
 
-        L.marker(labelLatLng, {
-          interactive: false,
-          keyboard: false,
-          zIndexOffset: 240,
-          icon: L.divIcon({
-            className: 'deed-plat-label-icon',
-            html: el,
-            iconSize: [0, 0],
-            iconAnchor: [0, 0],
-          }),
-        }).addTo(group);
-      }
-    }
+      // White halo casing beneath leader line for crisp readability over imagery & dark maps
+      L.polyline([anchorLatLng, elbowLatLng, landingLatLng], {
+        color: '#ffffff',
+        weight: 3.4,
+        opacity: 0.92,
+        interactive: false,
+        lineCap: 'round',
+        lineJoin: 'round',
+      }).addTo(group);
 
-    // 2. Tract Name & Acreage label at visual centroid
-    if (tract.showTractLabel !== false && computed.segments.length >= 3) {
-      const wrap = document.createElement('div');
-      wrap.className = 'deed-tract-label-text';
-      wrap.style.color = safeColor;
-      wrap.style.transform = 'translate(-50%, -50%)';
+      // Colored surveyor leader shaft + horizontal landing shoulder
+      L.polyline([anchorLatLng, elbowLatLng, landingLatLng], {
+        color: lbl.color,
+        weight: 1.35,
+        opacity: 0.96,
+        interactive: false,
+        lineCap: 'round',
+        lineJoin: 'round',
+      }).addTo(group);
 
-      const nameEl = document.createElement('div');
-      nameEl.style.fontSize = `${Math.max(10.5, fontSize + 1)}px`;
-      nameEl.style.fontWeight = '700';
-      nameEl.textContent = tract.name;
-      wrap.appendChild(nameEl);
+      // Filled triangular pointer arrowhead pointing right at the line midpoint
+      const headLen = 7.5;
+      const headHalfW = 3.1;
+      const baseX = anchorX - arrowDirX * headLen;
+      const baseY = anchorY - arrowDirY * headLen;
+      const perpX = -arrowDirY;
+      const perpY = arrowDirX;
+      const tipLatLng = anchorLatLng;
+      const wing1LatLng = map.layerPointToLatLng(
+        L.point(baseX + perpX * headHalfW, baseY + perpY * headHalfW)
+      );
+      const wing2LatLng = map.layerPointToLatLng(
+        L.point(baseX - perpX * headHalfW, baseY - perpY * headHalfW)
+      );
 
-      const acEl = document.createElement('div');
-      acEl.style.fontFamily = 'var(--font-mono)';
-      acEl.style.fontSize = `${Math.max(9.5, fontSize - 0.5)}px`;
-      acEl.style.fontWeight = '600';
-      acEl.textContent = `${computed.acres.toFixed(2)} Acres`;
-      wrap.appendChild(acEl);
+      L.polygon([tipLatLng, wing1LatLng, wing2LatLng], {
+        color: '#ffffff',
+        weight: 1,
+        fillColor: lbl.color,
+        fillOpacity: 1,
+        interactive: false,
+      }).addTo(group);
 
-      L.marker([computed.centroidLatLng.lat, computed.centroidLatLng.lng], {
+      // Horizontal callout badge aligned neatly to the landing shoulder
+      const labelLatLng = map.layerPointToLatLng(L.point(lbl.labelX, lbl.labelY));
+      const el = document.createElement('span');
+      el.className = 'deed-leader-label-text';
+      el.textContent = lbl.text;
+      el.style.color = lbl.color;
+      el.style.fontSize = `${fontSize}px`;
+      el.style.transform =
+        lbl.align === 'right' ? 'translate(-100%, -50%)' : 'translate(0%, -50%)';
+
+      L.marker(labelLatLng, {
         interactive: false,
         keyboard: false,
-        zIndexOffset: 230,
+        zIndexOffset: 260,
         icon: L.divIcon({
           className: 'deed-plat-label-icon',
-          html: wrap,
+          html: el,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        }),
+      }).addTo(group);
+    } else {
+      // Standard inline recorded-plat label aligned parallel to the boundary line
+      const angleDeg = (lbl.angleRad * 180) / Math.PI;
+      const labelLatLng = map.layerPointToLatLng(L.point(lbl.labelX, lbl.labelY));
+      const el = document.createElement('span');
+      el.className = 'deed-call-label-text';
+      el.textContent = lbl.text;
+      el.style.color = lbl.color;
+      el.style.fontSize = `${fontSize}px`;
+      el.style.transform = `translate(-50%, -50%) rotate(${angleDeg.toFixed(1)}deg)`;
+
+      L.marker(labelLatLng, {
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 240,
+        icon: L.divIcon({
+          className: 'deed-plat-label-icon',
+          html: el,
           iconSize: [0, 0],
           iconAnchor: [0, 0],
         }),
       }).addTo(group);
     }
+  }
 
-    // 3. Corner monuments & draggable POB handle for active tract
+  // 2. Tract Name & Acreage labels at visual centroids
+  for (const tLbl of layout.tractLabels) {
+    const wrap = document.createElement('div');
+    wrap.className = 'deed-tract-label-text';
+    wrap.style.color = tLbl.color;
+    wrap.style.transform = 'translate(-50%, -50%)';
+
+    const nameEl = document.createElement('div');
+    nameEl.style.fontSize = `${Math.max(10.5, fontSize + 1)}px`;
+    nameEl.style.fontWeight = '700';
+    nameEl.textContent = tLbl.name;
+    wrap.appendChild(nameEl);
+
+    const acEl = document.createElement('div');
+    acEl.style.fontFamily = 'var(--font-mono)';
+    acEl.style.fontSize = `${Math.max(9.5, fontSize - 0.5)}px`;
+    acEl.style.fontWeight = '600';
+    acEl.textContent = tLbl.acreageText;
+    wrap.appendChild(acEl);
+
+    const centroidLatLng = map.layerPointToLatLng(L.point(tLbl.x, tLbl.y));
+    L.marker(centroidLatLng, {
+      interactive: false,
+      keyboard: false,
+      zIndexOffset: 230,
+      icon: L.divIcon({
+        className: 'deed-plat-label-icon',
+        html: wrap,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      }),
+    }).addTo(group);
+  }
+
+  // 3. Corner monuments & draggable POB handle for active tract
+  for (const { layer, tract, computed, safeColor, isActive } of tractEntries) {
     if (isActive) {
       computed.verticesLatLng.forEach((v, vIdx) => {
         const isSnapAnchor = toolMode === 'deed-snap' && vIdx === snapVertexIndex;
@@ -593,6 +691,149 @@ function rebuildDeedPlatLabels(
   }
 }
 
+function computeFeatureBbox(geom: GeoJsonFeature['geometry']): {
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+} | null {
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+
+  const visitRing = (ring: number[][]) => {
+    for (const pt of ring) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const lng = pt[0];
+      const lat = pt[1];
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    }
+  };
+
+  if (geom.type === 'Polygon') {
+    const rings = geom.coordinates as number[][][];
+    if (rings[0]) visitRing(rings[0]);
+  } else if (geom.type === 'MultiPolygon') {
+    const polys = geom.coordinates as number[][][][];
+    for (const poly of polys) {
+      if (poly[0]) visitRing(poly[0]);
+    }
+  } else {
+    return null;
+  }
+
+  if (!Number.isFinite(minLat) || !Number.isFinite(minLng)) return null;
+  return { minLat, maxLat, minLng, maxLng };
+}
+
+function rebuildSavedParcelLabels(
+  map: L.Map,
+  group: L.LayerGroup,
+  layers: VectorLayer[]
+): void {
+  group.clearLayers();
+  const savedParcelLayers = layers.filter(
+    (l) => l.visible && l.kind === 'parcels' && l.showLabels !== false
+  );
+  if (savedParcelLayers.length === 0) return;
+
+  const viewBounds = map.getBounds();
+  const placedLabels: Array<{ x: number; y: number }> = [];
+
+  for (const layer of savedParcelLayers) {
+    for (const feature of layer.geojson.features) {
+      if (placedLabels.length >= 150) return;
+      if (!feature.geometry) continue;
+      const bbox = computeFeatureBbox(feature.geometry);
+      if (!bbox) continue;
+
+      if (
+        bbox.maxLat < viewBounds.getSouth() ||
+        bbox.minLat > viewBounds.getNorth() ||
+        bbox.maxLng < viewBounds.getWest() ||
+        bbox.minLng > viewBounds.getEast()
+      ) {
+        continue;
+      }
+
+      const swPt = map.latLngToContainerPoint([bbox.minLat, bbox.minLng]);
+      const nePt = map.latLngToContainerPoint([bbox.maxLat, bbox.maxLng]);
+      if (Math.max(Math.abs(nePt.x - swPt.x), Math.abs(swPt.y - nePt.y)) < 18) {
+        continue;
+      }
+
+      const centerLat = (bbox.minLat + bbox.maxLat) / 2;
+      const centerLng = (bbox.minLng + bbox.maxLng) / 2;
+      const pt = map.latLngToContainerPoint([centerLat, centerLng]);
+      if (placedLabels.some((p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 76)) {
+        continue;
+      }
+
+      const props = (feature.properties || {}) as Record<string, unknown>;
+      const rawOwner = typeof props.owner === 'string' ? props.owner.trim() : '';
+      const rawParcelId =
+        props.parcelId !== undefined && props.parcelId !== null
+          ? String(props.parcelId).trim()
+          : typeof props.name === 'string'
+          ? props.name.trim()
+          : '';
+      const ownerShort =
+        rawOwner && rawOwner !== 'Not Listed in Public GIS'
+          ? rawOwner.slice(0, 22)
+          : rawParcelId.slice(0, 18);
+
+      const rawAcres =
+        typeof props.acreage === 'number'
+          ? props.acreage
+          : props.acreage !== undefined && props.acreage !== null && props.acreage !== ''
+          ? Number(props.acreage)
+          : NaN;
+      const acresStr = Number.isFinite(rawAcres) ? `${rawAcres.toFixed(2)} ac` : '';
+
+      if (!ownerShort && !acresStr) continue;
+
+      placedLabels.push({ x: pt.x, y: pt.y });
+
+      const el = document.createElement('div');
+      el.className = 'parcel-centroid-label';
+      el.style.position = 'absolute';
+      el.style.left = '0';
+      el.style.top = '0';
+      el.style.transform = 'translate(-50%, -50%)';
+
+      if (ownerShort) {
+        const line1 = document.createElement('div');
+        line1.textContent = ownerShort;
+        el.appendChild(line1);
+      }
+      if (acresStr) {
+        const line2 = document.createElement('div');
+        line2.style.fontFamily = 'var(--font-mono)';
+        line2.style.fontSize = '9px';
+        line2.textContent = acresStr;
+        el.appendChild(line2);
+      }
+
+      const icon = L.divIcon({
+        className: 'contour-index-label-icon',
+        html: el,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      L.marker([centerLat, centerLng], {
+        icon,
+        interactive: false,
+        keyboard: false,
+        zIndexOffset: 245,
+      }).addTo(group);
+    }
+  }
+}
+
 export function MapViewport({
   baseLayer,
   baseOpacity,
@@ -630,6 +871,7 @@ export function MapViewport({
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
   const contourLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const deedLabelGroupRef = useRef<L.LayerGroup | null>(null);
+  const savedParcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
   const snapPreviewGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelGroupRef = useRef<L.LayerGroup | null>(null);
   const parcelLabelGroupRef = useRef<L.LayerGroup | null>(null);
@@ -709,6 +951,7 @@ export function MapViewport({
     vectorGroupRef.current = L.layerGroup().addTo(map);
     contourLabelGroupRef.current = L.layerGroup().addTo(map);
     deedLabelGroupRef.current = L.layerGroup().addTo(map);
+    savedParcelLabelGroupRef.current = L.layerGroup().addTo(map);
     snapPreviewGroupRef.current = L.layerGroup().addTo(map);
     parcelGroupRef.current = L.layerGroup().addTo(map);
     parcelLabelGroupRef.current = L.layerGroup().addTo(map);
@@ -735,6 +978,9 @@ export function MapViewport({
           (id) => onSelectDeedTractRef.current(id),
           (id, pob) => onSetDeedPobRef.current(id, pob)
         );
+      }
+      if (savedParcelLabelGroupRef.current) {
+        rebuildSavedParcelLabels(map, savedParcelLabelGroupRef.current, vectorLayersRef.current);
       }
       onViewportRef.current({
         center: { lat: c.lat, lng: c.lng },
@@ -1225,6 +1471,7 @@ export function MapViewport({
             weight: layer.weight,
             opacity: layer.opacity,
             fillColor: layer.color,
+            fillRule: 'nonzero',
             fillOpacity: layer.opacity * 0.18,
           };
         },
@@ -1255,6 +1502,56 @@ export function MapViewport({
             isMetric
               ? `${m.toFixed(1)} m`
               : `${(m * METERS_TO_FT).toLocaleString(undefined, { maximumFractionDigits: 1 })} ft`;
+
+          if (layer.kind === 'parcels') {
+            const ownerText =
+              typeof props.owner === 'string' && props.owner.trim()
+                ? props.owner.trim()
+                : 'Owner Not Listed';
+            const parcelIdText =
+              props.parcelId !== undefined && props.parcelId !== null
+                ? String(props.parcelId).trim()
+                : '';
+            const acresVal =
+              typeof props.acreage === 'number'
+                ? props.acreage
+                : props.acreage !== undefined && props.acreage !== null && props.acreage !== ''
+                ? Number(props.acreage)
+                : NaN;
+
+            const tip = document.createElement('div');
+            tip.className = 'space-y-0.5 max-w-[240px]';
+
+            const ownerLine = document.createElement('div');
+            ownerLine.className = 'font-semibold text-white truncate';
+            ownerLine.textContent = ownerText;
+            tip.appendChild(ownerLine);
+
+            const parts: string[] = [];
+            if (parcelIdText) parts.push(`ID: ${parcelIdText}`);
+            if (Number.isFinite(acresVal)) parts.push(`${acresVal.toFixed(2)} ac`);
+            if (parts.length > 0) {
+              const metaLine = document.createElement('div');
+              metaLine.className = 'font-mono text-[10px] text-slate-300';
+              metaLine.textContent = parts.join(' · ');
+              tip.appendChild(metaLine);
+            }
+
+            if (typeof props.siteAddress === 'string' && props.siteAddress.trim()) {
+              const addrLine = document.createElement('div');
+              addrLine.className = 'text-[10px] text-slate-300 truncate';
+              addrLine.textContent = props.siteAddress.trim();
+              tip.appendChild(addrLine);
+            }
+
+            leafletLayer.bindTooltip(tip, {
+              sticky: true,
+              direction: 'top',
+              offset: [0, -8],
+              className: 'parcel-hover-tooltip',
+            });
+            return;
+          }
 
           if (layer.kind === 'deed') {
             leafletLayer.on('click', () => {
@@ -1372,6 +1669,9 @@ export function MapViewport({
         (id) => onSelectDeedTractRef.current(id),
         (id, pob) => onSetDeedPobRef.current(id, pob)
       );
+    }
+    if (mapRef.current && savedParcelLabelGroupRef.current) {
+      rebuildSavedParcelLabels(mapRef.current, savedParcelLabelGroupRef.current, vectorLayers);
     }
   }, [vectorLayers, printConfig.unitSystem, activeDeedTractId, toolMode, deedSnapVertexIndex]);
 

@@ -56,6 +56,8 @@ export interface ParsedCarlsonBearing {
 export interface ComputedDeedSegment {
   call: DeedCall;
   index: number;
+  /** Standard survey plat line identifier (e.g. "L1", "L2", ...) */
+  lineName: string;
   parsedBearing: ParsedCarlsonBearing;
   distanceUnit: DeedDistanceUnit;
   distanceFeet: number;
@@ -68,7 +70,9 @@ export interface ComputedDeedSegment {
   endLocalFt: { east: number; north: number };
   startLatLng: { lat: number; lng: number };
   endLatLng: { lat: number; lng: number };
-  /** Recorded plat line label, e.g. N 45°30'15" E  245.50' */
+  /** Bearing & distance string without line name, e.g. N 45°30'15" E  245.50' */
+  bearingDistLabel: string;
+  /** Full recorded plat line label with line name, e.g. L1  N 45°30'15" E  245.50' */
   platLabel: string;
 }
 
@@ -391,11 +395,14 @@ export function computeDeedTract(tract: DeedTractData): ComputedDeedTract {
     const startLatLng = localFeetToLatLng(tract.pob, startLocalFt.east, startLocalFt.north);
     const endLatLng = localFeetToLatLng(tract.pob, endLocalFt.east, endLocalFt.north);
 
-    const platLabel = `${parsed.formatted}  ${formatPlatDistance(call.distance, unit)}`;
+    const lineName = `L${idx + 1}`;
+    const bearingDistLabel = `${parsed.formatted}  ${formatPlatDistance(call.distance, unit)}`;
+    const platLabel = `${lineName}  ${bearingDistLabel}`;
 
     segments.push({
       call,
       index: idx,
+      lineName,
       parsedBearing: parsed,
       distanceUnit: unit,
       distanceFeet,
@@ -407,6 +414,7 @@ export function computeDeedTract(tract: DeedTractData): ComputedDeedTract {
       endLocalFt,
       startLatLng,
       endLatLng,
+      bearingDistLabel,
       platLabel,
     });
 
@@ -573,7 +581,8 @@ export function buildDeedTractGeoJson(computed: ComputedDeedTract): GeoJsonFeatu
         deedRole: 'call',
         tractId: tract.id,
         tractName: tract.name,
-        name: `L${seg.index + 1}: ${seg.platLabel}`,
+        lineName: seg.lineName,
+        name: seg.platLabel,
         callNumber: seg.index + 1,
         bearingQddmmss: seg.parsedBearing.qddmmss,
         bearingFormatted: seg.parsedBearing.formatted,

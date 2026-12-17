@@ -170,6 +170,8 @@ export interface DeedTractData {
   closed: boolean;
   /** Show recorded-plat bearing & distance labels on every line */
   showCallLabels: boolean;
+  /** Automatically use leader/pointer callouts when line labels overlap or exceed line length (default: true) */
+  autoLeaderLabels?: boolean;
   /** Show tract name & acreage label at centroid */
   showTractLabel: boolean;
   /** Optional deed book/page or grantor notes */
@@ -281,6 +283,8 @@ export interface PrintLayoutConfig {
   showNorthArrow: boolean;
   showLegend: boolean;
   showContourLabels: boolean;
+  printLayerVisibility?: Record<string, boolean>;
+  legendLayerVisibility?: Record<string, boolean>;
 }
 
 export type ElevationSourceId = 'usgs-3dep-1m' | 'usgs-3dep-1m-strict' | 'terrarium-global';

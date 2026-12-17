@@ -32,6 +32,7 @@ import type {
   WorkspaceTab,
 } from './types/map';
 import { BUILTIN_BASE_LAYERS, DEFAULT_WGS84_CRS } from './types/map';
+import { buildDeedExcelBlob, buildDeedLineTableXlsx } from './utils/deedExcelExporter';
 import {
   buildDeedVectorLayer,
   computeDeedTract,
@@ -1044,6 +1045,7 @@ export default function App() {
       rotationDeg: 0,
       closed: true,
       showCallLabels: true,
+      autoLeaderLabels: true,
       showTractLabel: true,
       calls: [],
     };
@@ -1217,6 +1219,26 @@ export default function App() {
       const slug = layer.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'deed_tract';
       triggerFileDownload(blob, `${slug}.kml`);
       notify(`Exported "${layer.name}" as KML with bearing & distance attributes.`, 'success');
+    },
+    [notify]
+  );
+
+  const handleExportDeedExcel = useCallback(
+    async (layer: VectorLayer) => {
+      const tract = layer.meta?.deedTract;
+      if (!tract) return;
+      try {
+        const bytes = await buildDeedLineTableXlsx(tract);
+        const blob = buildDeedExcelBlob(bytes);
+        const slug = layer.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_') || 'deed_tract';
+        triggerFileDownload(blob, `${slug}_line_table.xlsx`);
+        notify(`Exported "${layer.name}" line table as Excel (.xlsx).`, 'success');
+      } catch (err) {
+        notify(
+          err instanceof Error ? err.message : 'Failed to export Excel line table.',
+          'error'
+        );
+      }
     },
     [notify]
   );
@@ -1681,6 +1703,7 @@ export default function App() {
         color: parcelConfig.color,
         weight: 2,
         opacity: 0.9,
+        showLabels: true,
         createdAt: Date.now(),
         meta: {
           source: parcelMeta?.sourceName || 'Tax GIS',
@@ -1787,6 +1810,7 @@ export default function App() {
                 <PrintPanel
                   config={printConfig}
                   onChange={(patch) => setPrintConfig((prev) => ({ ...prev, ...patch }))}
+                  vectorLayers={vectorLayers}
                   viewportCenter={viewportInfo.center}
                   aoiBounds={aoiBounds}
                   onPreviewSheet={() => runPrintRender('preview')}
@@ -1909,6 +1933,7 @@ export default function App() {
                   onExportGeoJson={handleExportDeedGeoJson}
                   onExportKml={handleExportDeedKml}
                   onExportDxf={(layer) => setDxfExportLayer(layer)}
+                  onExportExcel={handleExportDeedExcel}
                 />
               )}
             </div>
