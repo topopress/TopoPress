@@ -59,14 +59,16 @@ function tileToQuadkey(x: number, y: number, z: number): string {
   return quadkey;
 }
 
-// Small bounded LRU cache for proxied tiles so panning, printing, and exports are snappy
+// Bounded LRU cache for proxied tiles so panning, printing, and exports are snappy
 interface CachedTile {
   buffer: Buffer;
   contentType: string;
   ts: number;
 }
-const MAX_CACHE_ENTRIES = 450;
+const MAX_CACHE_ENTRIES = 3500;
+const MAX_CACHE_BYTES = 96 * 1024 * 1024; // 96 MB memory cap
 const tileCache = new Map<string, CachedTile>();
+let tileCacheBytes = 0;
 
 function getCachedTile(key: string): CachedTile | undefined {
   const entry = tileCache.get(key);
@@ -78,12 +80,47 @@ function getCachedTile(key: string): CachedTile | undefined {
 }
 
 function setCachedTile(key: string, entry: CachedTile): void {
-  if (tileCache.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = tileCache.keys().next().value;
-    if (oldestKey) tileCache.delete(oldestKey);
+  const existing = tileCache.get(key);
+  if (existing) {
+    tileCacheBytes -= existing.buffer.length;
+    tileCache.delete(key);
+  }
+  while (
+    tileCache.size > 0 &&
+    (tileCache.size >= MAX_CACHE_ENTRIES || tileCacheBytes + entry.buffer.length > MAX_CACHE_BYTES)
+  ) {
+    const oldest = tileCache.entries().next().value;
+    if (!oldest) break;
+    tileCacheBytes -= oldest[1].buffer.length;
+    tileCache.delete(oldest[0]);
   }
   tileCache.set(key, entry);
+  tileCacheBytes += entry.buffer.length;
 }
+
+// Lightweight concurrency limiter so we never overwhelm USGS dynamic rendering servers
+function createConcurrencyLimiter(maxConcurrent: number) {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    if (active >= maxConcurrent) {
+      await new Promise<void>((resolve) => queue.push(resolve));
+    }
+    active++;
+    try {
+      return await task();
+    } finally {
+      active--;
+      const next = queue.shift();
+      if (next) next();
+    }
+  };
+}
+
+const usgs3DepLimiter = createConcurrencyLimiter(4);
+const usgsCartoLimiter = createConcurrencyLimiter(8);
+const inFlightMetatiles = new Map<string, Promise<void>>();
+const inFlightTiles = new Map<string, Promise<CachedTile | null>>();
 
 // Strict SSRF IP check for user-supplied custom tile servers
 function isPrivateOrBlockedIp(ip: string): boolean {
@@ -144,47 +181,65 @@ async function validatePublicHttpsUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
-function tileToMercatorBbox(z: number, x: number, y: number): string {
+function tileToMercatorBbox(z: number, x: number, y: number, spanTiles = 1): string {
   const originShift = 20037508.342789244;
   const tileSpan = (2 * originShift) / Math.pow(2, z);
   const xmin = -originShift + x * tileSpan;
-  const xmax = xmin + tileSpan;
+  const xmax = xmin + tileSpan * spanTiles;
   const ymax = originShift - y * tileSpan;
-  const ymin = ymax - tileSpan;
+  const ymin = ymax - tileSpan * spanTiles;
   return `${xmin},${ymin},${xmax},${ymax}`;
 }
 
-function buildUsgs3DepWmsUrl(layerName: string, z: number, x: number, y: number): string {
-  const bbox = tileToMercatorBbox(z, x, y);
-  return `https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(layerName)}&STYLES=&CRS=EPSG:3857&BBOX=${bbox}&WIDTH=256&HEIGHT=256&FORMAT=image/jpeg`;
+function buildUsgs3DepWmsUrl(
+  layerName: string,
+  z: number,
+  x: number,
+  y: number,
+  spanTiles = 1
+): string {
+  const bbox = tileToMercatorBbox(z, x, y, spanTiles);
+  const px = 256 * spanTiles;
+  return `https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(layerName)}&STYLES=&CRS=EPSG:3857&BBOX=${bbox}&WIDTH=${px}&HEIGHT=${px}&FORMAT=image/jpeg`;
 }
 
-function buildArcGisDynamicOverlayUrl(serviceBaseUrl: string, z: number, x: number, y: number): string {
-  const bbox = tileToMercatorBbox(z, x, y);
-  return `${serviceBaseUrl}/export?bbox=${bbox}&bboxSR=3857&imageSR=3857&size=256,256&dpi=96&format=png32&transparent=true&f=image`;
+function buildArcGisDynamicOverlayUrl(
+  serviceBaseUrl: string,
+  z: number,
+  x: number,
+  y: number,
+  spanTiles = 1
+): string {
+  const bbox = tileToMercatorBbox(z, x, y, spanTiles);
+  const px = 256 * spanTiles;
+  return `${serviceBaseUrl}/export?bbox=${bbox}&bboxSR=3857&imageSR=3857&size=${px},${px}&dpi=96&format=png32&transparent=true&f=image`;
 }
 
-const USGS_3DEP_DYNAMIC_SOURCES = new Set([
-  'usgs-hillshade-multidirectional',
-  'usgs-hillshade-gray',
-  'usgs-hillshade-tinted',
-  'usgs-slope-map',
-]);
+const USGS_3DEP_WMS_LAYERS: Record<string, string> = {
+  'usgs-hillshade-multidirectional': '3DEPElevation:Hillshade Multidirectional',
+  'usgs-hillshade-gray': '3DEPElevation:Hillshade Gray',
+  'usgs-hillshade-tinted': '3DEPElevation:Hillshade Elevation Tinted',
+  'usgs-slope-map': '3DEPElevation:Slope Map',
+};
 
-const USGS_CARTO_DYNAMIC_SOURCES = new Set([
-  'usgs-transportation',
-  'usgs-nhd',
-  'usgs-contours',
-  'usgs-geonames',
-  'usgs-govunits',
-  'usgs-structures',
-  'usgs-wbd',
-  'usgs-map-indices',
-]);
+const USGS_CARTO_SERVICE_URLS: Record<string, string> = {
+  'usgs-transportation': 'https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer',
+  'usgs-nhd': 'https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer',
+  'usgs-contours': 'https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer',
+  'usgs-geonames': 'https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer',
+  'usgs-govunits': 'https://carto.nationalmap.gov/arcgis/rest/services/govunits/MapServer',
+  'usgs-structures': 'https://carto.nationalmap.gov/arcgis/rest/services/structures/MapServer',
+  'usgs-wbd': 'https://hydro.nationalmap.gov/arcgis/rest/services/wbd/MapServer',
+  'usgs-map-indices': 'https://carto.nationalmap.gov/arcgis/rest/services/map_indices/MapServer',
+};
+
+function isDynamicMetatileSource(source: string): boolean {
+  return source in USGS_3DEP_WMS_LAYERS || source in USGS_CARTO_SERVICE_URLS;
+}
 
 function getTileTimeoutMs(source: string, defaultMs: number): number {
-  if (USGS_3DEP_DYNAMIC_SOURCES.has(source)) return 25000;
-  if (USGS_CARTO_DYNAMIC_SOURCES.has(source)) return 16000;
+  if (source in USGS_3DEP_WMS_LAYERS) return 28000;
+  if (source in USGS_CARTO_SERVICE_URLS) return 18000;
   return defaultMs;
 }
 
@@ -321,11 +376,201 @@ async function fetchUsgsImageryTopoTile(
   }
 }
 
-// 1x1 transparent PNG fallback when a tile is out-of-bounds (404)
+// 1x1 transparent PNG fallback when a tile is out-of-bounds (404) or completely blank
 const TRANSPARENT_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
   'base64'
 );
+
+/**
+ * Fetches a 4x4 (1024x1024) metatile at identical native meters/pixel resolution
+ * for dynamic USGS 3DEP and Carto/Hydro services, slices all 16 crisp 256x256
+ * sub-tiles from a single decoded pixel buffer, and populates tileCache for all
+ * sibling tiles. Deduplicates concurrent requests within the same 4x4 block.
+ */
+async function fetchDynamicMetatileTile(
+  source: string,
+  z: number,
+  x: number,
+  y: number
+): Promise<CachedTile | null> {
+  const cacheKey = `${source}/${z}/${x}/${y}`;
+  const immediate = getCachedTile(cacheKey);
+  if (immediate) return immediate;
+
+  const metaSpan = Math.min(4, 1 << z);
+  const mx = Math.floor(x / metaSpan);
+  const my = Math.floor(y / metaSpan);
+  const baseX = mx * metaSpan;
+  const baseY = my * metaSpan;
+  const metaKey = `${source}/${z}/${mx}/${my}`;
+
+  let pending = inFlightMetatiles.get(metaKey);
+  if (!pending) {
+    const is3Dep = source in USGS_3DEP_WMS_LAYERS;
+    const limiter = is3Dep ? usgs3DepLimiter : usgsCartoLimiter;
+    const timeoutMs = getTileTimeoutMs(source, 16000);
+    const metaUrl = is3Dep
+      ? buildUsgs3DepWmsUrl(USGS_3DEP_WMS_LAYERS[source], z, baseX, baseY, metaSpan)
+      : buildArcGisDynamicOverlayUrl(USGS_CARTO_SERVICE_URLS[source], z, baseX, baseY, metaSpan);
+    const fallback3DepUrl = is3Dep
+      ? `https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?bbox=${tileToMercatorBbox(z, baseX, baseY, metaSpan)}&bboxSR=3857&imageSR=3857&size=${256 * metaSpan},${256 * metaSpan}&format=jpg&compressionQuality=85&renderingRule=${encodeURIComponent(JSON.stringify({ rasterFunction: USGS_3DEP_WMS_LAYERS[source].replace(/^3DEPElevation:/, '') }))}&f=image`
+      : metaUrl;
+    const expectedPx = 256 * metaSpan;
+
+    pending = limiter(async () => {
+      let imageBuf: Buffer | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const targetUrl = attempt === 0 ? metaUrl : fallback3DepUrl;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const res = await fetch(targetUrl, {
+            signal: controller.signal,
+            headers: TILE_FETCH_HEADERS,
+          });
+          if (res.ok) {
+            const ct = (res.headers.get('content-type') || '').toLowerCase();
+            if (ct.startsWith('image/')) {
+              const buf = Buffer.from(await res.arrayBuffer());
+              if (buf.length >= 64) {
+                imageBuf = buf;
+                break;
+              }
+            }
+          } else if (res.status !== 502 && res.status !== 503 && res.status !== 504 && res.status !== 429) {
+            break;
+          }
+        } catch {
+          // Retry transient timeout or network error once
+        } finally {
+          clearTimeout(timer);
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+
+      if (!imageBuf) return;
+
+      const ts = Date.now();
+      if (metaSpan === 1) {
+        setCachedTile(`${source}/${z}/${baseX}/${baseY}`, {
+          buffer: imageBuf,
+          contentType: is3Dep ? 'image/jpeg' : 'image/png',
+          ts,
+        });
+        return;
+      }
+
+      if (is3Dep) {
+        // Opaque 3DEP hillshade/slope JPEG: decode once into RGB, slice 16 tiles in parallel
+        let pipeline = sharp(imageBuf);
+        const meta = await pipeline.metadata();
+        if (meta.width !== expectedPx || meta.height !== expectedPx) {
+          pipeline = pipeline.resize(expectedPx, expectedPx, { fit: 'fill' });
+        }
+        const { data, info } = await pipeline
+          .removeAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+
+        const channels = info.channels;
+        const rowBytes = 256 * channels;
+        const encodeJobs: Array<Promise<void>> = [];
+
+        for (let dy = 0; dy < metaSpan; dy++) {
+          for (let dx = 0; dx < metaSpan; dx++) {
+            const tileRaw = Buffer.allocUnsafe(256 * rowBytes);
+            for (let row = 0; row < 256; row++) {
+              const srcOff = ((dy * 256 + row) * info.width + dx * 256) * channels;
+              data.copy(tileRaw, row * rowBytes, srcOff, srcOff + rowBytes);
+            }
+            const tx = baseX + dx;
+            const ty = baseY + dy;
+            encodeJobs.push(
+              sharp(tileRaw, { raw: { width: 256, height: 256, channels } })
+                .jpeg({ quality: 86, mozjpeg: false })
+                .toBuffer()
+                .then((buf) => {
+                  setCachedTile(`${source}/${z}/${tx}/${ty}`, {
+                    buffer: buf,
+                    contentType: 'image/jpeg',
+                    ts,
+                  });
+                })
+            );
+          }
+        }
+        await Promise.all(encodeJobs);
+      } else {
+        // Transparent USGS Carto/Hydro PNG overlay: decode once into RGBA, short-circuit blank tiles
+        let pipeline = sharp(imageBuf);
+        const meta = await pipeline.metadata();
+        if (meta.width !== expectedPx || meta.height !== expectedPx) {
+          pipeline = pipeline.resize(expectedPx, expectedPx, { fit: 'fill' });
+        }
+        const { data, info } = await pipeline
+          .ensureAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+
+        const rowBytes = 256 * 4;
+        const encodeJobs: Array<Promise<void>> = [];
+
+        for (let dy = 0; dy < metaSpan; dy++) {
+          for (let dx = 0; dx < metaSpan; dx++) {
+            const tileRaw = Buffer.allocUnsafe(256 * rowBytes);
+            let hasVisiblePixel = false;
+            for (let row = 0; row < 256; row++) {
+              const srcOff = ((dy * 256 + row) * info.width + dx * 256) * 4;
+              const dstOff = row * rowBytes;
+              data.copy(tileRaw, dstOff, srcOff, srcOff + rowBytes);
+              if (!hasVisiblePixel) {
+                for (let a = 3; a < rowBytes; a += 4) {
+                  if (tileRaw[dstOff + a] !== 0) {
+                    hasVisiblePixel = true;
+                    break;
+                  }
+                }
+              }
+            }
+            const tx = baseX + dx;
+            const ty = baseY + dy;
+            if (!hasVisiblePixel) {
+              setCachedTile(`${source}/${z}/${tx}/${ty}`, {
+                buffer: TRANSPARENT_PNG,
+                contentType: 'image/png',
+                ts,
+              });
+            } else {
+              encodeJobs.push(
+                sharp(tileRaw, { raw: { width: 256, height: 256, channels: 4 } })
+                  .png({ compressionLevel: 4, adaptiveFiltering: false })
+                  .toBuffer()
+                  .then((buf) => {
+                    setCachedTile(`${source}/${z}/${tx}/${ty}`, {
+                      buffer: buf,
+                      contentType: 'image/png',
+                      ts,
+                    });
+                  })
+              );
+            }
+          }
+        }
+        await Promise.all(encodeJobs);
+      }
+    }).finally(() => {
+      inFlightMetatiles.delete(metaKey);
+    });
+
+    inFlightMetatiles.set(metaKey, pending);
+  }
+
+  await pending;
+  return getCachedTile(cacheKey) ?? null;
+}
 
 // Built-in allowlisted tile proxy (ensures CORS-clean canvas compositing for printing, MBTiles, and KMZ)
 app.get('/api/tiles/:source/:z/:x/:y', async (req, res) => {
@@ -364,58 +609,83 @@ app.get('/api/tiles/:source/:z/:x/:y', async (req, res) => {
     return;
   }
 
-  const controller = new AbortController();
-  const timeoutMs = getTileTimeoutMs(source, 10000);
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    if (source === 'usgs-imagery-topo') {
-      const result = await fetchUsgsImageryTopoTile(z, x, y, controller.signal);
-      if (result.status === 'not-found') {
-        res.setHeader('Content-Type', 'image/png');
-        res.setHeader('Cache-Control', 'public, max-age=3600');
-        res.send(TRANSPARENT_PNG);
+  // Fast path: 4x4 metatile batching & slicing for dynamic USGS 3DEP / Carto / Hydro layers
+  if (isDynamicMetatileSource(source)) {
+    try {
+      const tile = await fetchDynamicMetatileTile(source, z, x, y);
+      if (!tile) {
+        res.status(502).json({ error: 'Upstream USGS tile server did not return an image.' });
         return;
       }
-      if (result.status === 'error') {
-        res.status(502).json({ error: `Upstream tile server returned ${result.code}` });
-        return;
-      }
-      setCachedTile(cacheKey, { buffer: result.buffer, contentType: result.contentType, ts: Date.now() });
-      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('Content-Type', tile.contentType);
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.send(result.buffer);
-      return;
+      res.send(tile.buffer);
+    } catch {
+      res.status(504).json({ error: 'Tile fetch timed out or failed.' });
     }
-
-    const upstream = await fetch(upstreamUrl, {
-      signal: controller.signal,
-      headers: TILE_FETCH_HEADERS,
-    });
-    if (upstream.status === 404 || upstream.status === 204) {
-      res.setHeader('Content-Type', 'image/png');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
-      res.send(TRANSPARENT_PNG);
-      return;
-    }
-    if (!upstream.ok) {
-      res.status(502).json({ error: `Upstream tile server returned ${upstream.status}` });
-      return;
-    }
-    const contentType = upstream.headers.get('content-type') || 'image/jpeg';
-    if (!contentType.toLowerCase().startsWith('image/')) {
-      res.status(502).json({ error: 'Upstream tile server returned a non-image response.' });
-      return;
-    }
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    setCachedTile(cacheKey, { buffer, contentType, ts: Date.now() });
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.send(buffer);
-  } catch {
-    res.status(504).json({ error: 'Tile fetch timed out or failed.' });
-  } finally {
-    clearTimeout(timeout);
+    return;
   }
+
+  // Deduplicate concurrent requests for standard cached tile sources
+  let pendingTile = inFlightTiles.get(cacheKey);
+  if (!pendingTile) {
+    pendingTile = (async (): Promise<CachedTile | null> => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        if (source === 'usgs-imagery-topo') {
+          const result = await fetchUsgsImageryTopoTile(z, x, y, controller.signal);
+          if (result.status === 'not-found') {
+            return { buffer: TRANSPARENT_PNG, contentType: 'image/png', ts: Date.now() };
+          }
+          if (result.status === 'error') {
+            return null;
+          }
+          const entry: CachedTile = {
+            buffer: result.buffer,
+            contentType: result.contentType,
+            ts: Date.now(),
+          };
+          setCachedTile(cacheKey, entry);
+          return entry;
+        }
+
+        const upstream = await fetch(upstreamUrl, {
+          signal: controller.signal,
+          headers: TILE_FETCH_HEADERS,
+        });
+        if (upstream.status === 404 || upstream.status === 204) {
+          return { buffer: TRANSPARENT_PNG, contentType: 'image/png', ts: Date.now() };
+        }
+        if (!upstream.ok) {
+          return null;
+        }
+        const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+        if (!contentType.toLowerCase().startsWith('image/')) {
+          return null;
+        }
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        const entry: CachedTile = { buffer, contentType, ts: Date.now() };
+        setCachedTile(cacheKey, entry);
+        return entry;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timeout);
+        inFlightTiles.delete(cacheKey);
+      }
+    })();
+    inFlightTiles.set(cacheKey, pendingTile);
+  }
+
+  const tile = await pendingTile;
+  if (!tile) {
+    res.status(504).json({ error: 'Tile fetch timed out or failed.' });
+    return;
+  }
+  res.setHeader('Content-Type', tile.contentType);
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(tile.buffer);
 });
 
 // Custom HTTPS XYZ/TMS tile proxy with strict SSRF protection
@@ -944,7 +1214,14 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
         url = buildAllowlistedTileUrl(sourceId, z, x, y);
       }
     }
-    if (!baseBuf && !isCustom && sourceId === 'usgs-imagery-topo') {
+    if (!baseBuf && !isCustom && isDynamicMetatileSource(sourceId)) {
+      if (!signal.aborted) {
+        const metaTile = await fetchDynamicMetatileTile(sourceId, z, x, y);
+        if (metaTile) {
+          baseBuf = metaTile.buffer;
+        }
+      }
+    } else if (!baseBuf && !isCustom && sourceId === 'usgs-imagery-topo') {
       const reqController = new AbortController();
       const onParentAbort = () => reqController.abort();
       signal.addEventListener('abort', onParentAbort, { once: true });

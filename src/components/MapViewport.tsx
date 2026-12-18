@@ -1483,6 +1483,8 @@ export function MapViewport({
       attribution: baseLayer.attribution,
       opacity: baseOpacityRef.current,
       zIndex: 1,
+      updateWhenZooming: false,
+      keepBuffer: 3,
     });
     tileLayer.addTo(map);
     tileLayer.bringToBack();
@@ -1538,6 +1540,8 @@ export function MapViewport({
           attribution: item.source.attribution,
           opacity: item.opacity,
           zIndex: zIdx,
+          updateWhenZooming: false,
+          keepBuffer: 3,
         });
         layer.addTo(map);
         existing.set(item.source.id, layer);
