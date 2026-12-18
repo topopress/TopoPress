@@ -15,14 +15,14 @@ export function buildProxyTileUrl(layer: BaseLayerSource, z: number, x: number, 
     });
     return `/api/tiles/custom?${params.toString()}`;
   }
-  return `/api/tiles/${encodeURIComponent(layer.id)}/${z}/${x}/${y}`;
+  return `/api/tiles/${encodeURIComponent(layer.id)}/${z}/${x}/${y}?v=2`;
 }
 
 export function buildLeafletTileTemplate(layer: BaseLayerSource): string {
   if (layer.isCustom && layer.customTemplate) {
     return `/api/tiles/custom?template=${encodeURIComponent(layer.customTemplate)}&z={z}&x={x}&y={y}`;
   }
-  return `/api/tiles/${encodeURIComponent(layer.id)}/{z}/{x}/{y}`;
+  return `/api/tiles/${encodeURIComponent(layer.id)}/{z}/{x}/{y}?v=2`;
 }
 
 export function lngLatToTile(lng: number, lat: number, z: number): { x: number; y: number } {

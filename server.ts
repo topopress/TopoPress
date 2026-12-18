@@ -376,9 +376,9 @@ async function fetchUsgsImageryTopoTile(
   }
 }
 
-// 1x1 transparent PNG fallback when a tile is out-of-bounds (404) or completely blank
+// 1x1 fully transparent PNG (RGBA 0,0,0,0) fallback when a tile is out-of-bounds (404) or completely blank
 const TRANSPARENT_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADUlEQVQImWNgYGBgAAAABQABh6FO1AAAAABJRU5ErkJggg==',
   'base64'
 );
 
