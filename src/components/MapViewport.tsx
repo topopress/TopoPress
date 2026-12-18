@@ -15,17 +15,19 @@ import {
 } from 'lucide-react';
 import proj4 from 'proj4';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  BaseLayerSource,
-  BoundingBox,
-  DownloadedTileSet,
-  GeoJsonFeature,
-  MapToolMode,
-  ParcelFeature,
-  ParcelLayerConfig,
-  PrintLayoutConfig,
-  RasterOverlay,
-  VectorLayer,
+import {
+  buildBaseMapCssFilter,
+  type BaseLayerSource,
+  type BaseMapStyleConfig,
+  type BoundingBox,
+  type DownloadedTileSet,
+  type GeoJsonFeature,
+  type MapToolMode,
+  type ParcelFeature,
+  type ParcelLayerConfig,
+  type PrintLayoutConfig,
+  type RasterOverlay,
+  type VectorLayer,
 } from '../types/map';
 import {
   computeDeedPlatLabelLayout,
@@ -54,6 +56,12 @@ import { formatVerbalScale } from './sidebar/PrintPanel';
 interface MapViewportProps {
   baseLayer: BaseLayerSource;
   baseOpacity: number;
+  baseMapStyle: BaseMapStyleConfig;
+  foregroundBaseLayers: Array<{
+    source: BaseLayerSource;
+    visible: boolean;
+    opacity: number;
+  }>;
   rasterOverlays: RasterOverlay[];
   downloadedTileSets: DownloadedTileSet[];
   vectorLayers: VectorLayer[];
@@ -972,6 +980,8 @@ function rebuildCustomFeatureLabels(
 export function MapViewport({
   baseLayer,
   baseOpacity,
+  baseMapStyle,
+  foregroundBaseLayers,
   rasterOverlays,
   downloadedTileSets,
   vectorLayers,
@@ -1001,6 +1011,9 @@ export function MapViewport({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const baseLayerRef = useRef<L.TileLayer | null>(null);
+  const foregroundBaseLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
+  const baseOpacityRef = useRef<number>(baseOpacity);
+  const baseMapStyleRef = useRef<BaseMapStyleConfig>(baseMapStyle);
   const rasterLayersRef = useRef<Map<string, L.TileLayer>>(new Map());
   const offlineLayersRef = useRef<Map<string, L.GridLayer>>(new Map());
   const vectorGroupRef = useRef<L.LayerGroup | null>(null);
@@ -1468,18 +1481,72 @@ export function MapViewport({
       maxZoom: 23,
       minZoom: baseLayer.minZoom,
       attribution: baseLayer.attribution,
-      opacity: baseOpacity,
+      opacity: baseOpacityRef.current,
+      zIndex: 1,
     });
     tileLayer.addTo(map);
     tileLayer.bringToBack();
+    const container = tileLayer.getContainer();
+    if (container) {
+      const cssFilter = buildBaseMapCssFilter(baseMapStyleRef.current);
+      container.style.filter = cssFilter === 'none' ? '' : cssFilter;
+    }
     baseLayerRef.current = tileLayer;
   }, [baseLayer]);
 
   useEffect(() => {
+    baseOpacityRef.current = baseOpacity;
     if (baseLayerRef.current) {
       baseLayerRef.current.setOpacity(baseOpacity);
     }
   }, [baseOpacity]);
+
+  useEffect(() => {
+    baseMapStyleRef.current = baseMapStyle;
+    const container = baseLayerRef.current?.getContainer();
+    if (container) {
+      const cssFilter = buildBaseMapCssFilter(baseMapStyle);
+      container.style.filter = cssFilter === 'none' ? '' : cssFilter;
+    }
+  }, [baseMapStyle]);
+
+  // Sync Foreground Base / USGS Overlay Tile Layers (ordered bottom-to-top above base layer)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const existing = foregroundBaseLayersRef.current;
+    const visibleItems = foregroundBaseLayers.filter((item) => item.visible && item.opacity > 0);
+    const wantedIds = new Set(visibleItems.map((item) => item.source.id));
+
+    for (const [id, layer] of existing.entries()) {
+      if (!wantedIds.has(id)) {
+        layer.remove();
+        existing.delete(id);
+      }
+    }
+
+    visibleItems.forEach((item, idx) => {
+      const zIdx = 5 + idx;
+      let layer = existing.get(item.source.id);
+      if (!layer) {
+        const template = buildLeafletTileTemplate(item.source);
+        layer = L.tileLayer(template, {
+          maxNativeZoom: item.source.maxZoom,
+          maxZoom: 23,
+          minZoom: item.source.minZoom,
+          attribution: item.source.attribution,
+          opacity: item.opacity,
+          zIndex: zIdx,
+        });
+        layer.addTo(map);
+        existing.set(item.source.id, layer);
+      } else {
+        layer.setOpacity(item.opacity);
+        layer.setZIndex(zIdx);
+      }
+    });
+  }, [foregroundBaseLayers]);
 
   // Sync Uploaded GeoTIFF Imagery Overlays
   useEffect(() => {

@@ -1,13 +1,15 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
 import proj4 from 'proj4';
-import type {
-  BaseLayerSource,
-  BoundingBox,
-  DownloadedTileSet,
-  PrintLayoutConfig,
-  RasterOverlay,
-  VectorLayer,
+import {
+  buildBaseMapCssFilter,
+  type BaseLayerSource,
+  type BaseMapStyleConfig,
+  type BoundingBox,
+  type DownloadedTileSet,
+  type PrintLayoutConfig,
+  type RasterOverlay,
+  type VectorLayer,
 } from '../types/map';
 import {
   computeDeedPlatLabelLayout,
@@ -752,6 +754,8 @@ export interface RenderPrintOptions {
   config: PrintLayoutConfig;
   baseLayer: BaseLayerSource;
   baseOpacity: number;
+  baseMapStyle?: BaseMapStyleConfig;
+  foregroundBaseLayers?: Array<{ source: BaseLayerSource; opacity: number }>;
   rasterOverlays?: RasterOverlay[];
   vectorLayers: VectorLayer[];
   onProgress?: (pct: number, message: string) => void;
@@ -769,7 +773,16 @@ export interface RenderedPrintSheet {
 export async function renderPrintSheetCanvas(
   options: RenderPrintOptions
 ): Promise<RenderedPrintSheet> {
-  const { config, baseLayer, baseOpacity, rasterOverlays = [], vectorLayers, onProgress } = options;
+  const {
+    config,
+    baseLayer,
+    baseOpacity,
+    baseMapStyle,
+    foregroundBaseLayers = [],
+    rasterOverlays = [],
+    vectorLayers,
+    onProgress,
+  } = options;
   const dims = getPaperDimensionsIn(config);
   const bounds = computePrintFrameBounds(config);
 
@@ -801,8 +814,8 @@ export async function renderPrintSheetCanvas(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvasW, canvasH);
 
-  // Light map well background
-  ctx.fillStyle = '#f1f5f9';
+  // Light map well background (pure white when fading base map so prints stay clean)
+  ctx.fillStyle = baseOpacity < 0.999 ? '#ffffff' : '#f1f5f9';
   ctx.fillRect(mapX, mapY, mapW, mapH);
 
   // Determine optimal zoom for target pixel width
@@ -841,12 +854,16 @@ export async function renderPrintSheetCanvas(
     onProgress?.(pct, `Compositing tiles (${completed}/${tileCoords.length})...`);
   });
 
-  // Composite base tiles clipped cleanly to map neatline
+  // Composite base tiles clipped cleanly to map neatline (with optional base map styling filter)
+  const baseFilter = buildBaseMapCssFilter(baseMapStyle);
   ctx.save();
   ctx.beginPath();
   ctx.rect(mapX, mapY, mapW, mapH);
   ctx.clip();
   ctx.globalAlpha = baseOpacity;
+  if (baseFilter !== 'none') {
+    ctx.filter = baseFilter;
+  }
 
   for (const item of images) {
     const dx = mapX + ((item.x - nwTileF.x) / tileSpanX) * mapW;
@@ -856,6 +873,54 @@ export async function renderPrintSheetCanvas(
     ctx.drawImage(item.img, dx, dy, dw, dh);
   }
   ctx.restore();
+
+  // Composite foreground base / USGS overlay layers above the background base tiles
+  const activeForegrounds = foregroundBaseLayers.filter((fg) => fg.opacity > 0);
+  for (let fgIdx = 0; fgIdx < activeForegrounds.length; fgIdx++) {
+    const fg = activeForegrounds[fgIdx];
+    const fgZoom = pickOptimalPrintZoom(bounds, mapW, fg.source.maxZoom);
+    const fgNw = lngLatToTileFloat(bounds.west, bounds.north, fgZoom);
+    const fgSe = lngLatToTileFloat(bounds.east, bounds.south, fgZoom);
+    const fgMinTx = Math.floor(fgNw.x);
+    const fgMaxTx = Math.floor(fgSe.x);
+    const fgMinTy = Math.floor(fgNw.y);
+    const fgMaxTy = Math.floor(fgSe.y);
+    const fgSpanX = Math.max(1e-9, fgSe.x - fgNw.x);
+    const fgSpanY = Math.max(1e-9, fgSe.y - fgNw.y);
+    const fgCoords: Array<{ x: number; y: number }> = [];
+    for (let ty = fgMinTy; ty <= fgMaxTy; ty++) {
+      for (let tx = fgMinTx; tx <= fgMaxTx; tx++) {
+        fgCoords.push({ x: tx, y: ty });
+      }
+    }
+    onProgress?.(
+      80 + Math.round(((fgIdx + 1) / (activeForegrounds.length + 1)) * 4),
+      `Compositing foreground layer: ${fg.source.name}…`
+    );
+    const fgImgs: Array<{ x: number; y: number; img: HTMLImageElement }> = [];
+    await runWithConcurrency(fgCoords, 6, async (tc) => {
+      const url = buildProxyTileUrl(fg.source, fgZoom, tc.x, tc.y);
+      const img = await fetchImageFromUrl(url);
+      if (img && img.naturalWidth > 1) {
+        fgImgs.push({ x: tc.x, y: tc.y, img });
+      }
+    });
+    if (fgImgs.length > 0) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(mapX, mapY, mapW, mapH);
+      ctx.clip();
+      ctx.globalAlpha = fg.opacity;
+      for (const item of fgImgs) {
+        const dx = mapX + ((item.x - fgNw.x) / fgSpanX) * mapW;
+        const dy = mapY + ((item.y - fgNw.y) / fgSpanY) * mapH;
+        const dw = (1 / fgSpanX) * mapW + 0.75;
+        const dh = (1 / fgSpanY) * mapH + 0.75;
+        ctx.drawImage(item.img, dx, dy, dw, dh);
+      }
+      ctx.restore();
+    }
+  }
 
   // Composite visible GeoTIFF imagery overlays above base tiles
   const activeRasters = rasterOverlays.filter(
@@ -2179,6 +2244,9 @@ export async function exportKmzImagery(options: {
   zoom: number;
   source?: BaseLayerSource;
   tileSet?: DownloadedTileSet;
+  baseOpacity?: number;
+  baseMapStyle?: BaseMapStyleConfig;
+  foregroundBaseLayers?: Array<{ source: BaseLayerSource; opacity: number }>;
   burnRasters?: RasterOverlay[];
   burnVectors?: VectorLayer[];
   includeContourLabels?: boolean;
@@ -2191,12 +2259,17 @@ export async function exportKmzImagery(options: {
     zoom,
     source,
     tileSet,
+    baseOpacity = 1,
+    baseMapStyle,
+    foregroundBaseLayers = [],
     burnRasters = [],
     burnVectors,
     includeContourLabels = true,
     signal,
     onProgress,
   } = options;
+  const kmzBaseFilter = buildBaseMapCssFilter(baseMapStyle);
+  const activeForegrounds = foregroundBaseLayers.filter((fg) => fg.opacity > 0);
   const nw = lngLatToTileFloat(bounds.west, bounds.north, zoom);
   const se = lngLatToTileFloat(bounds.east, bounds.south, zoom);
 
@@ -2305,6 +2378,33 @@ export async function exportKmzImagery(options: {
       throw new Error('KMZ export cancelled.');
     }
 
+    // Fetch foreground base / USGS overlay tiles for this block
+    const blockForegroundImages = new Map<
+      string,
+      { fgZoom: number; tiles: Map<string, HTMLImageElement> }
+    >();
+    if (activeForegrounds.length > 0) {
+      for (const fg of activeForegrounds) {
+        const fgZoom = Math.min(zoom, fg.source.maxZoom);
+        const shift = zoom - fgZoom;
+        const uniqueFgCoords = new Map<string, { fx: number; fy: number }>();
+        for (const c of blockTileCoords) {
+          const fx = c.tx >> shift;
+          const fy = c.ty >> shift;
+          uniqueFgCoords.set(`${fx}_${fy}`, { fx, fy });
+        }
+        const tMap = new Map<string, HTMLImageElement>();
+        await runWithConcurrency(Array.from(uniqueFgCoords.values()), 6, async ({ fx, fy }) => {
+          if (signal?.aborted) return;
+          const img = await fetchImageFromUrl(buildProxyTileUrl(fg.source, fgZoom, fx, fy));
+          if (img && img.naturalWidth > 1) {
+            tMap.set(`${fx}_${fy}`, img);
+          }
+        });
+        blockForegroundImages.set(fg.source.id, { fgZoom, tiles: tMap });
+      }
+    }
+
     // Fetch overlapping GeoTIFF overlay tiles for this block
     const blockRasterImages = new Map<string, Map<string, HTMLImageElement>>();
     if (activeRasters.length > 0) {
@@ -2342,10 +2442,15 @@ export async function exportKmzImagery(options: {
     const ctx = canvas.getContext('2d');
     if (!ctx) continue;
 
-    ctx.fillStyle = '#e2e8f0';
+    ctx.fillStyle = baseOpacity < 0.999 ? '#ffffff' : '#e2e8f0';
     ctx.fillRect(0, 0, targetW, targetH);
 
     let hasAnyTile = false;
+    ctx.save();
+    ctx.globalAlpha = baseOpacity;
+    if (kmzBaseFilter !== 'none') {
+      ctx.filter = kmzBaseFilter;
+    }
     for (const c of blockTileCoords) {
       const key = `${c.tx}_${c.ty}`;
       const img = blockBaseImages.get(key);
@@ -2353,6 +2458,37 @@ export async function exportKmzImagery(options: {
         ctx.drawImage(img, c.dx * 256, c.dy * 256, 256, 256);
         hasAnyTile = true;
       }
+    }
+    ctx.restore();
+
+    for (const fg of activeForegrounds) {
+      const entry = blockForegroundImages.get(fg.source.id);
+      if (!entry) continue;
+      const shift = zoom - entry.fgZoom;
+      const scale = 1 << shift;
+      ctx.save();
+      ctx.globalAlpha = fg.opacity;
+      for (const c of blockTileCoords) {
+        const fx = c.tx >> shift;
+        const fy = c.ty >> shift;
+        const fgImg = entry.tiles.get(`${fx}_${fy}`);
+        if (!fgImg) continue;
+        if (shift === 0) {
+          ctx.drawImage(fgImg, c.dx * 256, c.dy * 256, 256, 256);
+        } else {
+          const subX = c.tx - (fx << shift);
+          const subY = c.ty - (fy << shift);
+          const sw = fgImg.naturalWidth / scale;
+          const sh = fgImg.naturalHeight / scale;
+          ctx.drawImage(fgImg, subX * sw, subY * sh, sw, sh, c.dx * 256, c.dy * 256, 256, 256);
+        }
+        hasAnyTile = true;
+      }
+      ctx.restore();
+    }
+
+    for (const c of blockTileCoords) {
+      const key = `${c.tx}_${c.ty}`;
       for (const raster of activeRasters) {
         const ovImg = blockRasterImages.get(raster.id)?.get(key);
         if (ovImg) {

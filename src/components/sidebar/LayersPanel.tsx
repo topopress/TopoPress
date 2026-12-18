@@ -1,4 +1,6 @@
 import {
+  ArrowDown,
+  ArrowUp,
   ChevronDown,
   ChevronRight,
   Crosshair,
@@ -16,20 +18,29 @@ import {
   Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Spline,
   Tag,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
-import type {
-  BaseLayerSource,
-  BoundingBox,
-  DownloadedTileSet,
-  MapToolMode,
-  ParcelLayerConfig,
-  RasterOverlay,
-  VectorLayer,
-  WorkspaceTab,
+import {
+  BASE_MAP_STYLE_PRESETS,
+  BUILTIN_USGS_OVERLAYS,
+  DEFAULT_BASE_MAP_STYLE,
+  isBaseMapStyleModified,
+  type BaseLayerSource,
+  type BaseMapStyleConfig,
+  type BaseMapStylePreset,
+  type BaseOverlayLayer,
+  type BoundingBox,
+  type DownloadedTileSet,
+  type MapToolMode,
+  type ParcelLayerConfig,
+  type RasterOverlay,
+  type VectorLayer,
+  type WorkspaceTab,
 } from '../../types/map';
 import { computeGeoJsonBounds, formatBytes } from '../../utils/geo';
 import { geoJsonToKml } from '../../utils/vectorParsers';
@@ -54,6 +65,17 @@ interface LayersPanelProps {
   onSelectBase: (id: string) => void;
   baseOpacity: number;
   onChangeBaseOpacity: (val: number) => void;
+  baseMapStyle: BaseMapStyleConfig;
+  onChangeBaseMapStyle: (patch: Partial<BaseMapStyleConfig>) => void;
+  onApplyBaseMapPreset: (preset: BaseMapStylePreset) => void;
+  onResetBaseMapStyle: () => void;
+  foregroundBaseLayers: BaseOverlayLayer[];
+  onToggleForegroundBaseLayer: (sourceId: string, defaultOpacity?: number) => void;
+  onToggleForegroundBaseVisible: (sourceId: string) => void;
+  onChangeForegroundBaseOpacity: (sourceId: string, opacity: number) => void;
+  onMoveForegroundBaseLayer: (sourceId: string, direction: 'up' | 'down') => void;
+  onRemoveForegroundBaseLayer: (sourceId: string) => void;
+  onClearForegroundBaseLayers: () => void;
   onOpenCustomSourceModal: () => void;
   onDeleteCustomSource: (id: string) => void;
   rasterOverlays: RasterOverlay[];
@@ -99,6 +121,17 @@ export function LayersPanel({
   onSelectBase,
   baseOpacity,
   onChangeBaseOpacity,
+  baseMapStyle,
+  onChangeBaseMapStyle,
+  onApplyBaseMapPreset,
+  onResetBaseMapStyle,
+  foregroundBaseLayers,
+  onToggleForegroundBaseLayer,
+  onToggleForegroundBaseVisible,
+  onChangeForegroundBaseOpacity,
+  onMoveForegroundBaseLayer,
+  onRemoveForegroundBaseLayer,
+  onClearForegroundBaseLayers,
   onOpenCustomSourceModal,
   onDeleteCustomSource,
   rasterOverlays,
@@ -132,10 +165,32 @@ export function LayersPanel({
 }: LayersPanelProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const geotiffInputRef = useRef<HTMLInputElement | null>(null);
+  const [baseStyleOpen, setBaseStyleOpen] = useState<boolean>(false);
+  const [usgsOverlaysOpen, setUsgsOverlaysOpen] = useState<boolean>(true);
+  const [extraForegroundSourceId, setExtraForegroundSourceId] = useState<string>('');
   const [expandedVectorId, setExpandedVectorId] = useState<string | null>(null);
   const [expandedFeatureKey, setExpandedFeatureKey] = useState<string | null>(null);
   const [featureSearchByLayer, setFeatureSearchByLayer] = useState<Record<string, string>>({});
   const [showAllFeaturesByLayer, setShowAllFeaturesByLayer] = useState<Record<string, boolean>>({});
+
+  const allOverlayCatalogById = new Map<string, BaseLayerSource>(
+    [...baseSources, ...BUILTIN_USGS_OVERLAYS].map((s) => [s.id, s])
+  );
+  const activeForegroundIds = new Set(foregroundBaseLayers.map((l) => l.sourceId));
+  const addableBaseSources = baseSources.filter((s) => !activeForegroundIds.has(s.id));
+
+  const baseStyleModified = isBaseMapStyleModified(baseMapStyle, baseOpacity);
+  const activePresetId =
+    BASE_MAP_STYLE_PRESETS.find(
+      (p) =>
+        Math.abs(p.opacity - baseOpacity) < 0.005 &&
+        p.style.grayscale === baseMapStyle.grayscale &&
+        p.style.saturation === baseMapStyle.saturation &&
+        p.style.brightness === baseMapStyle.brightness &&
+        p.style.contrast === baseMapStyle.contrast &&
+        p.style.sepia === baseMapStyle.sepia &&
+        p.style.hueRotate === baseMapStyle.hueRotate
+    )?.id ?? null;
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -187,66 +242,491 @@ export function LayersPanel({
           </button>
         </div>
 
-        <div className="space-y-1">
-          {baseSources.map((src) => {
-            const selected = src.id === activeBaseId;
-            return (
-              <div
-                key={src.id}
-                className={`group flex items-start justify-between gap-2 px-2.5 py-2 rounded-md border transition-colors ${
-                  selected
-                    ? 'bg-blue-50/70 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/80'
-                    : 'bg-white dark:bg-transparent border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:border-slate-200 dark:hover:border-slate-700/80'
-                }`}
-              >
-                <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer">
-                  <input
-                    type="radio"
-                    name="base-layer"
-                    checked={selected}
-                    onChange={() => onSelectBase(src.id)}
-                    className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{src.name}</div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      {src.provider} · z{src.minZoom}–{src.maxZoom}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Background Layer
+          </div>
+          <div className="space-y-1 max-h-60 overflow-y-auto pr-0.5 sidebar-scroll">
+            {baseSources.map((src) => {
+              const selected = src.id === activeBaseId;
+              const inForeground = activeForegroundIds.has(src.id);
+              return (
+                <div
+                  key={src.id}
+                  className={`group flex items-start justify-between gap-2 px-2.5 py-1.5 rounded-md border transition-colors ${
+                    selected
+                      ? 'bg-blue-50/70 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800/80'
+                      : 'bg-white dark:bg-transparent border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:border-slate-200 dark:hover:border-slate-700/80'
+                  }`}
+                >
+                  <label className="flex items-start gap-2.5 flex-1 min-w-0 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="base-layer"
+                      checked={selected}
+                      onChange={() => onSelectBase(src.id)}
+                      className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">{src.name}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {src.provider} · z{src.minZoom}–{src.maxZoom}
+                      </div>
                     </div>
+                  </label>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {!selected && !inForeground && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleForegroundBaseLayer(src.id, 0.55)}
+                        title={`Add ${src.name} as a foreground overlay`}
+                        className="p-1 text-slate-400 dark:text-slate-500 hover:text-blue-700 dark:hover:text-blue-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {src.isCustom && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteCustomSource(src.id)}
+                        aria-label={`Remove ${src.name}`}
+                        className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                </label>
-                {src.isCustom && (
-                  <button
-                    type="button"
-                    onClick={() => onDeleteCustomSource(src.id)}
-                    aria-label={`Remove ${src.name}`}
-                    className="p-1 text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-            );
-          })}
+                </div>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Base Opacity Slider */}
-        <div className="pt-1 flex items-center justify-between gap-3">
-          <label htmlFor="base-opacity" className="text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-            Base Opacity
-          </label>
-          <input
-            id="base-opacity"
-            type="range"
-            min={0.15}
-            max={1}
-            step={0.05}
-            value={baseOpacity}
-            onChange={(e) => onChangeBaseOpacity(Number(e.target.value))}
-            className="flex-1 accent-blue-700 dark:accent-blue-500"
-          />
-          <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400 w-9 text-right">
-            {Math.round(baseOpacity * 100)}%
-          </span>
+        {/* Base Map Styling Controls */}
+        <div className="pt-1 border border-slate-200 dark:border-slate-700/80 rounded-md bg-slate-50/70 dark:bg-slate-800/40 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+            <button
+              type="button"
+              onClick={() => setBaseStyleOpen((v) => !v)}
+              className="flex items-center gap-1.5 text-left flex-1 min-w-0 cursor-pointer"
+            >
+              {baseStyleOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              )}
+              <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                Base Map Styling
+              </span>
+              {baseStyleModified && (
+                <span className="text-[10px] font-medium text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                  · Modified
+                </span>
+              )}
+            </button>
+            {baseStyleModified && (
+              <button
+                type="button"
+                onClick={onResetBaseMapStyle}
+                title="Reset base map styling to Original"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset
+              </button>
+            )}
+          </div>
+
+          {baseStyleOpen && (
+            <div className="px-2.5 pb-2.5 pt-1 border-t border-slate-200/80 dark:border-slate-700/70 space-y-2.5">
+              {/* Quick Style Presets */}
+              <div className="grid grid-cols-3 gap-1">
+                {BASE_MAP_STYLE_PRESETS.map((preset) => {
+                  const isActive = activePresetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => onApplyBaseMapPreset(preset)}
+                      title={preset.description}
+                      className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors truncate cursor-pointer ${
+                        isActive
+                          ? 'bg-blue-600 text-white border-blue-600 dark:bg-blue-600 dark:border-blue-500'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Fine-Grain Sliders */}
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-opacity"
+                    onDoubleClick={() => onChangeBaseOpacity(1)}
+                    title="Double-click to reset to 100%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Opacity
+                  </label>
+                  <input
+                    id="base-opacity"
+                    type="range"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    value={baseOpacity}
+                    onChange={(e) => onChangeBaseOpacity(Number(e.target.value))}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {Math.round(baseOpacity * 100)}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-grayscale"
+                    onDoubleClick={() => onChangeBaseMapStyle({ grayscale: DEFAULT_BASE_MAP_STYLE.grayscale })}
+                    title="Double-click to reset to 0%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Grayscale
+                  </label>
+                  <input
+                    id="base-grayscale"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={baseMapStyle.grayscale}
+                    onChange={(e) => onChangeBaseMapStyle({ grayscale: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.grayscale}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-saturation"
+                    onDoubleClick={() => onChangeBaseMapStyle({ saturation: DEFAULT_BASE_MAP_STYLE.saturation })}
+                    title="Double-click to reset to 100%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Saturation
+                  </label>
+                  <input
+                    id="base-saturation"
+                    type="range"
+                    min={0}
+                    max={200}
+                    step={5}
+                    value={baseMapStyle.saturation}
+                    onChange={(e) => onChangeBaseMapStyle({ saturation: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.saturation}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-brightness"
+                    onDoubleClick={() => onChangeBaseMapStyle({ brightness: DEFAULT_BASE_MAP_STYLE.brightness })}
+                    title="Double-click to reset to 100%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Brightness
+                  </label>
+                  <input
+                    id="base-brightness"
+                    type="range"
+                    min={40}
+                    max={180}
+                    step={5}
+                    value={baseMapStyle.brightness}
+                    onChange={(e) => onChangeBaseMapStyle({ brightness: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.brightness}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-contrast"
+                    onDoubleClick={() => onChangeBaseMapStyle({ contrast: DEFAULT_BASE_MAP_STYLE.contrast })}
+                    title="Double-click to reset to 100%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Contrast
+                  </label>
+                  <input
+                    id="base-contrast"
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={5}
+                    value={baseMapStyle.contrast}
+                    onChange={(e) => onChangeBaseMapStyle({ contrast: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.contrast}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-sepia"
+                    onDoubleClick={() => onChangeBaseMapStyle({ sepia: DEFAULT_BASE_MAP_STYLE.sepia })}
+                    title="Double-click to reset to 0%"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Sepia
+                  </label>
+                  <input
+                    id="base-sepia"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={baseMapStyle.sepia}
+                    onChange={(e) => onChangeBaseMapStyle({ sepia: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.sepia}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="base-hue"
+                    onDoubleClick={() => onChangeBaseMapStyle({ hueRotate: DEFAULT_BASE_MAP_STYLE.hueRotate })}
+                    title="Double-click to reset to 0°"
+                    className="text-[11px] text-slate-600 dark:text-slate-400 w-[72px] shrink-0 select-none cursor-pointer"
+                  >
+                    Hue Shift
+                  </label>
+                  <input
+                    id="base-hue"
+                    type="range"
+                    min={-180}
+                    max={180}
+                    step={5}
+                    value={baseMapStyle.hueRotate}
+                    onChange={(e) => onChangeBaseMapStyle({ hueRotate: Number(e.target.value) })}
+                    className="flex-1 accent-blue-700 dark:accent-blue-500"
+                  />
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-10 text-right shrink-0">
+                    {baseMapStyle.hueRotate > 0 ? `+${baseMapStyle.hueRotate}°` : `${baseMapStyle.hueRotate}°`}
+                  </span>
+                </div>
+              </div>
+
+              <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                Applies to the background layer on the live map and Print / KMZ exports. Double-click any label to reset it.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Foreground Map Layers (Multi-Layer Stack & All USGS Overlays) */}
+        <div className="border border-slate-200 dark:border-slate-700/80 rounded-md bg-slate-50/70 dark:bg-slate-800/40 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+            <button
+              type="button"
+              onClick={() => setUsgsOverlaysOpen((v) => !v)}
+              className="flex items-center gap-1.5 text-left flex-1 min-w-0 cursor-pointer"
+            >
+              {usgsOverlaysOpen ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              )}
+              <Layers className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
+                Foreground Layers ({foregroundBaseLayers.length})
+              </span>
+            </button>
+            {foregroundBaseLayers.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearForegroundBaseLayers}
+                title="Remove all foreground map layers"
+                className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer shrink-0"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+
+          {/* Active Foreground Stack (drawn bottom-to-top; displayed top-to-bottom) */}
+          {foregroundBaseLayers.length > 0 && (
+            <div className="px-2.5 pb-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-700/70 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                <span>Active Stack (Top → Background)</span>
+              </div>
+              {[...foregroundBaseLayers].reverse().map((item, revIdx) => {
+                const src = allOverlayCatalogById.get(item.sourceId);
+                if (!src) return null;
+                const isTop = revIdx === 0;
+                const isBottom = revIdx === foregroundBaseLayers.length - 1;
+                return (
+                  <div
+                    key={item.sourceId}
+                    className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/80 px-2 py-1.5 space-y-1.5"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onToggleForegroundBaseVisible(item.sourceId)}
+                        title={item.visible ? 'Hide layer' : 'Show layer'}
+                        className={`p-0.5 rounded cursor-pointer ${
+                          item.visible
+                            ? 'text-blue-700 dark:text-blue-400'
+                            : 'text-slate-400 dark:text-slate-600'
+                        }`}
+                      >
+                        {item.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      </button>
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[11px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {src.name}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isTop}
+                        onClick={() => onMoveForegroundBaseLayer(item.sourceId, 'up')}
+                        title="Move layer toward top (foreground)"
+                        className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBottom}
+                        onClick={() => onMoveForegroundBaseLayer(item.sourceId, 'down')}
+                        title="Move layer toward background"
+                        className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRemoveForegroundBaseLayer(item.sourceId)}
+                        title={`Remove ${src.name}`}
+                        className="p-0.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2 pl-5">
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">Opacity</span>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={1}
+                        step={0.05}
+                        value={item.opacity}
+                        onChange={(e) =>
+                          onChangeForegroundBaseOpacity(item.sourceId, Number(e.target.value))
+                        }
+                        className="flex-1 accent-blue-700 dark:accent-blue-500"
+                      />
+                      <span className="text-[10px] font-mono tabular-nums text-slate-600 dark:text-slate-400 w-8 text-right">
+                        {Math.round(item.opacity * 100)}%
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {usgsOverlaysOpen && (
+            <div className="px-2.5 pb-2.5 pt-2 border-t border-slate-200/80 dark:border-slate-700/70 space-y-2.5">
+              {/* Transparent USGS National Map Overlays */}
+              <div className="space-y-1">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  USGS Transparent Overlays
+                </div>
+                <div className="space-y-0.5">
+                  {BUILTIN_USGS_OVERLAYS.map((ov) => {
+                    const checked = activeForegroundIds.has(ov.id);
+                    return (
+                      <label
+                        key={ov.id}
+                        title={ov.description}
+                        className="flex items-start gap-2 px-1.5 py-1 rounded hover:bg-slate-200/60 dark:hover:bg-slate-700/50 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleForegroundBaseLayer(ov.id, 1)}
+                          className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                            {ov.name}
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                            {ov.description}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Stack Any Other Base Map as Foreground */}
+              {addableBaseSources.length > 0 && (
+                <div className="space-y-1 pt-1 border-t border-slate-200/80 dark:border-slate-700/70">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Stack Base Map in Foreground
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={extraForegroundSourceId}
+                      onChange={(e) => setExtraForegroundSourceId(e.target.value)}
+                      className="flex-1 min-w-0 text-[11px] rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 px-2 py-1"
+                    >
+                      <option value="">Choose a base map…</option>
+                      {addableBaseSources.map((src) => (
+                        <option key={src.id} value={src.id}>
+                          {src.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!extraForegroundSourceId}
+                      onClick={() => {
+                        if (!extraForegroundSourceId) return;
+                        onToggleForegroundBaseLayer(extraForegroundSourceId, 0.55);
+                        setExtraForegroundSourceId('');
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 cursor-pointer disabled:cursor-default shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

@@ -13,6 +13,9 @@ import { TileExportPanel } from './components/sidebar/TileExportPanel';
 import { TopBar } from './components/TopBar';
 import type {
   BaseLayerSource,
+  BaseMapStyleConfig,
+  BaseMapStylePreset,
+  BaseOverlayLayer,
   BoundingBox,
   ContourConfig,
   DeedTractData,
@@ -33,7 +36,12 @@ import type {
   VectorLayer,
   WorkspaceTab,
 } from './types/map';
-import { BUILTIN_BASE_LAYERS, DEFAULT_WGS84_CRS } from './types/map';
+import {
+  BUILTIN_BASE_LAYERS,
+  BUILTIN_USGS_OVERLAYS,
+  DEFAULT_BASE_MAP_STYLE,
+  DEFAULT_WGS84_CRS,
+} from './types/map';
 import { buildDeedExcelBlob, buildDeedLineTableXlsx } from './utils/deedExcelExporter';
 import {
   buildDeedVectorLayer,
@@ -102,14 +110,185 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Base layers
+  // Base layers & visual styling
   const [customSources, setCustomSources] = useState<BaseLayerSource[]>([]);
   const [activeBaseId, setActiveBaseId] = useState<string>('usgs-topo');
-  const [baseOpacity, setBaseOpacity] = useState<number>(1);
+  const [baseOpacity, setBaseOpacity] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('topopress_base_opacity'));
+      if (Number.isFinite(saved) && saved >= 0.1 && saved <= 1) return saved;
+    } catch {
+      // Ignore storage read errors
+    }
+    return 1;
+  });
+  const [baseMapStyle, setBaseMapStyle] = useState<BaseMapStyleConfig>(() => {
+    try {
+      const raw = localStorage.getItem('topopress_base_map_style');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<BaseMapStyleConfig>;
+        return {
+          grayscale:
+            typeof parsed.grayscale === 'number'
+              ? Math.max(0, Math.min(100, parsed.grayscale))
+              : DEFAULT_BASE_MAP_STYLE.grayscale,
+          saturation:
+            typeof parsed.saturation === 'number'
+              ? Math.max(0, Math.min(200, parsed.saturation))
+              : DEFAULT_BASE_MAP_STYLE.saturation,
+          brightness:
+            typeof parsed.brightness === 'number'
+              ? Math.max(40, Math.min(180, parsed.brightness))
+              : DEFAULT_BASE_MAP_STYLE.brightness,
+          contrast:
+            typeof parsed.contrast === 'number'
+              ? Math.max(50, Math.min(200, parsed.contrast))
+              : DEFAULT_BASE_MAP_STYLE.contrast,
+          sepia:
+            typeof parsed.sepia === 'number'
+              ? Math.max(0, Math.min(100, parsed.sepia))
+              : DEFAULT_BASE_MAP_STYLE.sepia,
+          hueRotate:
+            typeof parsed.hueRotate === 'number'
+              ? Math.max(-180, Math.min(180, parsed.hueRotate))
+              : DEFAULT_BASE_MAP_STYLE.hueRotate,
+        };
+      }
+    } catch {
+      // Ignore invalid saved JSON
+    }
+    return { ...DEFAULT_BASE_MAP_STYLE };
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('topopress_base_opacity', String(baseOpacity));
+      localStorage.setItem('topopress_base_map_style', JSON.stringify(baseMapStyle));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [baseOpacity, baseMapStyle]);
+
+  const handleChangeBaseMapStyle = useCallback((patch: Partial<BaseMapStyleConfig>) => {
+    setBaseMapStyle((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleApplyBaseMapPreset = useCallback((preset: BaseMapStylePreset) => {
+    setBaseOpacity(preset.opacity);
+    setBaseMapStyle({ ...preset.style });
+  }, []);
+
+  const handleResetBaseMapStyle = useCallback(() => {
+    setBaseOpacity(1);
+    setBaseMapStyle({ ...DEFAULT_BASE_MAP_STYLE });
+  }, []);
+
+  // Multi-layer foreground base / USGS overlay stack (ordered bottom-to-top)
+  const [foregroundBaseLayers, setForegroundBaseLayers] = useState<BaseOverlayLayer[]>(() => {
+    try {
+      const raw = localStorage.getItem('topopress_foreground_base_layers');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter(
+              (item): item is BaseOverlayLayer =>
+                Boolean(item) && typeof item.sourceId === 'string' && item.sourceId.length > 0
+            )
+            .map((item) => ({
+              sourceId: item.sourceId,
+              visible: item.visible !== false,
+              opacity:
+                typeof item.opacity === 'number' && Number.isFinite(item.opacity)
+                  ? Math.max(0.1, Math.min(1, item.opacity))
+                  : 1,
+            }));
+        }
+      }
+    } catch {
+      // Ignore invalid saved JSON
+    }
+    return [];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('topopress_foreground_base_layers', JSON.stringify(foregroundBaseLayers));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [foregroundBaseLayers]);
+
+  const handleToggleForegroundBaseLayer = useCallback(
+    (sourceId: string, defaultOpacity = 1) => {
+      setForegroundBaseLayers((prev) => {
+        if (prev.some((item) => item.sourceId === sourceId)) {
+          return prev.filter((item) => item.sourceId !== sourceId);
+        }
+        return [...prev, { sourceId, visible: true, opacity: defaultOpacity }];
+      });
+    },
+    []
+  );
+
+  const handleToggleForegroundBaseVisible = useCallback((sourceId: string) => {
+    setForegroundBaseLayers((prev) =>
+      prev.map((item) =>
+        item.sourceId === sourceId ? { ...item, visible: !item.visible } : item
+      )
+    );
+  }, []);
+
+  const handleChangeForegroundBaseOpacity = useCallback((sourceId: string, opacity: number) => {
+    setForegroundBaseLayers((prev) =>
+      prev.map((item) => (item.sourceId === sourceId ? { ...item, opacity } : item))
+    );
+  }, []);
+
+  const handleMoveForegroundBaseLayer = useCallback(
+    (sourceId: string, direction: 'up' | 'down') => {
+      // Array is ordered bottom-to-top (index 0 = closest to background, last = top foreground)
+      setForegroundBaseLayers((prev) => {
+        const idx = prev.findIndex((item) => item.sourceId === sourceId);
+        if (idx < 0) return prev;
+        const targetIdx = direction === 'up' ? idx + 1 : idx - 1;
+        if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, moved);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleRemoveForegroundBaseLayer = useCallback((sourceId: string) => {
+    setForegroundBaseLayers((prev) => prev.filter((item) => item.sourceId !== sourceId));
+  }, []);
+
+  const handleClearForegroundBaseLayers = useCallback(() => {
+    setForegroundBaseLayers([]);
+  }, []);
 
   const allBaseSources = useMemo(
     () => [...BUILTIN_BASE_LAYERS, ...customSources],
     [customSources]
+  );
+
+  const allStackableSourcesById = useMemo(
+    () => new Map<string, BaseLayerSource>([...allBaseSources, ...BUILTIN_USGS_OVERLAYS].map((s) => [s.id, s])),
+    [allBaseSources]
+  );
+
+  const resolvedForegroundBaseLayers = useMemo(
+    () =>
+      foregroundBaseLayers
+        .map((item) => {
+          const source = allStackableSourcesById.get(item.sourceId);
+          return source ? { source, visible: item.visible, opacity: item.opacity } : null;
+        })
+        .filter((x): x is { source: BaseLayerSource; visible: boolean; opacity: number } => x !== null),
+    [foregroundBaseLayers, allStackableSourcesById]
   );
 
   const activeBaseLayer = useMemo(
@@ -383,6 +562,7 @@ export default function App() {
     if (activeBaseId === id) {
       setActiveBaseId('usgs-topo');
     }
+    setForegroundBaseLayers((prev) => prev.filter((item) => item.sourceId !== id));
     await deleteCustomBaseSource(id).catch(() => {});
   };
 
@@ -511,6 +691,11 @@ export default function App() {
         bounds: tileSet.bounds,
         zoom: tileSet.maxZoom,
         tileSet,
+        baseOpacity,
+        baseMapStyle,
+        foregroundBaseLayers: resolvedForegroundBaseLayers
+          .filter((fg) => fg.visible)
+          .map((fg) => ({ source: fg.source, opacity: fg.opacity })),
         burnRasters: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -645,6 +830,11 @@ export default function App() {
         bounds: aoiBounds,
         zoom: tileExportConfig.kmzZoom,
         source,
+        baseOpacity,
+        baseMapStyle,
+        foregroundBaseLayers: resolvedForegroundBaseLayers
+          .filter((fg) => fg.visible)
+          .map((fg) => ({ source: fg.source, opacity: fg.opacity })),
         burnRasters: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -1372,6 +1562,10 @@ export default function App() {
         config: printConfig,
         baseLayer: activeBaseLayer,
         baseOpacity,
+        baseMapStyle,
+        foregroundBaseLayers: resolvedForegroundBaseLayers
+          .filter((fg) => fg.visible)
+          .map((fg) => ({ source: fg.source, opacity: fg.opacity })),
         rasterOverlays,
         vectorLayers,
         onProgress: (_pct, msg) => setPrintProgressText(msg),
@@ -1808,6 +2002,17 @@ export default function App() {
                   onSelectBase={handleSelectBase}
                   baseOpacity={baseOpacity}
                   onChangeBaseOpacity={setBaseOpacity}
+                  baseMapStyle={baseMapStyle}
+                  onChangeBaseMapStyle={handleChangeBaseMapStyle}
+                  onApplyBaseMapPreset={handleApplyBaseMapPreset}
+                  onResetBaseMapStyle={handleResetBaseMapStyle}
+                  foregroundBaseLayers={foregroundBaseLayers}
+                  onToggleForegroundBaseLayer={handleToggleForegroundBaseLayer}
+                  onToggleForegroundBaseVisible={handleToggleForegroundBaseVisible}
+                  onChangeForegroundBaseOpacity={handleChangeForegroundBaseOpacity}
+                  onMoveForegroundBaseLayer={handleMoveForegroundBaseLayer}
+                  onRemoveForegroundBaseLayer={handleRemoveForegroundBaseLayer}
+                  onClearForegroundBaseLayers={handleClearForegroundBaseLayers}
                   onOpenCustomSourceModal={() => setCustomSourceModalOpen(true)}
                   onDeleteCustomSource={handleDeleteCustomSource}
                   rasterOverlays={rasterOverlays}
@@ -1997,6 +2202,8 @@ export default function App() {
         <MapViewport
           baseLayer={activeBaseLayer}
           baseOpacity={baseOpacity}
+          baseMapStyle={baseMapStyle}
+          foregroundBaseLayers={resolvedForegroundBaseLayers}
           rasterOverlays={rasterOverlays}
           downloadedTileSets={downloadedTileSets}
           vectorLayers={vectorLayers}

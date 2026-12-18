@@ -28,7 +28,14 @@ export interface BaseLayerSource {
   minZoom: number;
   format: 'jpg' | 'png';
   isCustom?: boolean;
+  isOverlay?: boolean;
   customTemplate?: string;
+}
+
+export interface BaseOverlayLayer {
+  sourceId: string;
+  visible: boolean;
+  opacity: number;
 }
 
 export const BUILTIN_BASE_LAYERS: BaseLayerSource[] = [
@@ -73,6 +80,76 @@ export const BUILTIN_BASE_LAYERS: BaseLayerSource[] = [
     format: 'jpg',
   },
   {
+    id: 'usgs-imagery-only',
+    name: 'USGS Imagery Only',
+    provider: 'USGS National Map',
+    description: 'Official USGS bare orthoimagery without labels or overlays',
+    attribution: 'USGS The National Map',
+    minZoom: 1,
+    maxZoom: 16,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-imagery-topo',
+    name: 'USGS Imagery Topo',
+    provider: 'USGS National Map',
+    description: 'USGS orthoimagery fused with hydrography, roads & place labels',
+    attribution: 'USGS The National Map / Esri Reference',
+    minZoom: 1,
+    maxZoom: 16,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-shaded-relief',
+    name: 'USGS Shaded Relief',
+    provider: 'USGS National Map',
+    description: 'Fast cached USGS terrain shaded relief base map',
+    attribution: 'USGS The National Map',
+    minZoom: 1,
+    maxZoom: 16,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-hillshade-multidirectional',
+    name: 'USGS Hillshade Multidirectional',
+    provider: 'USGS 3DEP Elevation',
+    description: 'Bare-earth LiDAR multidirectional shaded relief from USGS 3DEP',
+    attribution: 'USGS 3D Elevation Program (3DEP)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-hillshade-gray',
+    name: 'USGS Hillshade Gray',
+    provider: 'USGS 3DEP Elevation',
+    description: 'Classic 315°/45° grayscale bare-earth LiDAR hillshade from USGS 3DEP',
+    attribution: 'USGS 3D Elevation Program (3DEP)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-hillshade-tinted',
+    name: 'USGS Elevation Tinted Hillshade',
+    provider: 'USGS 3DEP Elevation',
+    description: 'Color hypsometric elevation tint combined with 3DEP hillshade',
+    attribution: 'USGS 3D Elevation Program (3DEP)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'jpg',
+  },
+  {
+    id: 'usgs-slope-map',
+    name: 'USGS Slope Map',
+    provider: 'USGS 3DEP Elevation',
+    description: 'Terrain slope steepness shading generated from 3DEP elevation',
+    attribution: 'USGS 3D Elevation Program (3DEP)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'jpg',
+  },
+  {
     id: 'usgs-scanned-quads',
     name: 'USGS Scanned Quads',
     provider: 'USGS Historical / DRG',
@@ -92,17 +169,218 @@ export const BUILTIN_BASE_LAYERS: BaseLayerSource[] = [
     maxZoom: 17,
     format: 'png',
   },
+];
+
+export const BUILTIN_USGS_OVERLAYS: BaseLayerSource[] = [
   {
-    id: 'usgs-imagery-topo',
-    name: 'USGS Imagery Topo',
-    provider: 'USGS National Map',
-    description: 'USGS orthoimagery fused with hydrography, roads & place labels',
-    attribution: 'USGS The National Map / Esri Reference',
+    id: 'usgs-transportation',
+    name: 'USGS Roads & Transportation',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent highways, roads, trails, railroads & airports',
+    attribution: 'USGS The National Map: National Transportation Dataset',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-hydro',
+    name: 'USGS Hydrography',
+    provider: 'USGS National Map Overlay',
+    description: 'Fast cached transparent streams, rivers, lakes & wetlands',
+    attribution: 'USGS The National Map: National Hydrography Dataset',
     minZoom: 1,
     maxZoom: 16,
-    format: 'jpg',
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-nhd',
+    name: 'USGS NHD Detailed Hydro',
+    provider: 'USGS National Map Overlay',
+    description: 'High-detail dynamic NHD flowlines, springs & waterbodies',
+    attribution: 'USGS National Hydrography Dataset (NHD)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-contours',
+    name: 'USGS Contours',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent topographic elevation contour lines & index labels',
+    attribution: 'USGS The National Map: 3DEP Contours',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-geonames',
+    name: 'USGS Geographic Names',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent place names, peaks, valleys, creeks & features (GNIS)',
+    attribution: 'USGS Geographic Names Information System (GNIS)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-govunits',
+    name: 'USGS Government Boundaries',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent state, county, national forest & federal land boundaries',
+    attribution: 'USGS National Boundaries Dataset',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-structures',
+    name: 'USGS Structures',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent schools, cemeteries, churches, fire stations & landmarks',
+    attribution: 'USGS National Structures Dataset',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-wbd',
+    name: 'USGS Watershed Boundaries',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent HUC watershed & sub-basin hydrologic boundaries',
+    attribution: 'USGS Watershed Boundary Dataset (WBD)',
+    minZoom: 1,
+    maxZoom: 18,
+    format: 'png',
+    isOverlay: true,
+  },
+  {
+    id: 'usgs-map-indices',
+    name: 'USGS Topo Quad Index',
+    provider: 'USGS National Map Overlay',
+    description: 'Transparent 7.5-minute 1:24,000 topographic quadrangle grid & names',
+    attribution: 'USGS US Topo Map Indices',
+    minZoom: 1,
+    maxZoom: 16,
+    format: 'png',
+    isOverlay: true,
   },
 ];
+
+export interface BaseMapStyleConfig {
+  /** 0–100 (%) */
+  grayscale: number;
+  /** 0–200 (%) — 100 is original */
+  saturation: number;
+  /** 40–180 (%) — 100 is original */
+  brightness: number;
+  /** 50–200 (%) — 100 is original */
+  contrast: number;
+  /** 0–100 (%) */
+  sepia: number;
+  /** -180–180 (deg) */
+  hueRotate: number;
+}
+
+export const DEFAULT_BASE_MAP_STYLE: BaseMapStyleConfig = {
+  grayscale: 0,
+  saturation: 100,
+  brightness: 100,
+  contrast: 100,
+  sepia: 0,
+  hueRotate: 0,
+};
+
+export interface BaseMapStylePreset {
+  id: string;
+  label: string;
+  description: string;
+  opacity: number;
+  style: BaseMapStyleConfig;
+}
+
+export const BASE_MAP_STYLE_PRESETS: BaseMapStylePreset[] = [
+  {
+    id: 'original',
+    label: 'Original',
+    description: 'Default unmodified base map colors',
+    opacity: 1,
+    style: { ...DEFAULT_BASE_MAP_STYLE },
+  },
+  {
+    id: 'grayscale',
+    label: 'Grayscale',
+    description: 'Clean black-and-white topographic background',
+    opacity: 1,
+    style: { grayscale: 100, saturation: 100, brightness: 102, contrast: 105, sepia: 0, hueRotate: 0 },
+  },
+  {
+    id: 'muted',
+    label: 'Muted',
+    description: 'Desaturated & softly faded so vectors stand out',
+    opacity: 0.85,
+    style: { grayscale: 35, saturation: 55, brightness: 106, contrast: 95, sepia: 0, hueRotate: 0 },
+  },
+  {
+    id: 'faded-bw',
+    label: 'Faded B&W',
+    description: 'Light gray plat background for deeds & parcels',
+    opacity: 0.65,
+    style: { grayscale: 100, saturation: 100, brightness: 112, contrast: 92, sepia: 0, hueRotate: 0 },
+  },
+  {
+    id: 'crisp-bw',
+    label: 'Crisp B&W',
+    description: 'High-contrast monochrome for sharp contour lines',
+    opacity: 1,
+    style: { grayscale: 100, saturation: 100, brightness: 100, contrast: 135, sepia: 0, hueRotate: 0 },
+  },
+  {
+    id: 'sepia',
+    label: 'Sepia',
+    description: 'Warm archival quadrangle paper tone',
+    opacity: 1,
+    style: { grayscale: 20, saturation: 85, brightness: 102, contrast: 102, sepia: 65, hueRotate: 0 },
+  },
+];
+
+export function buildBaseMapCssFilter(style?: BaseMapStyleConfig | null): string {
+  if (!style) return 'none';
+  const parts: string[] = [];
+  if (style.grayscale > 0) parts.push(`grayscale(${Math.max(0, Math.min(100, style.grayscale))}%)`);
+  if (style.saturation !== 100) {
+    parts.push(`saturate(${Math.max(0, Math.min(200, style.saturation))}%)`);
+  }
+  if (style.brightness !== 100) {
+    parts.push(`brightness(${Math.max(40, Math.min(180, style.brightness))}%)`);
+  }
+  if (style.contrast !== 100) {
+    parts.push(`contrast(${Math.max(50, Math.min(200, style.contrast))}%)`);
+  }
+  if (style.sepia > 0) parts.push(`sepia(${Math.max(0, Math.min(100, style.sepia))}%)`);
+  if (style.hueRotate !== 0) {
+    parts.push(`hue-rotate(${Math.max(-180, Math.min(180, style.hueRotate))}deg)`);
+  }
+  return parts.length > 0 ? parts.join(' ') : 'none';
+}
+
+export function isBaseMapStyleModified(style: BaseMapStyleConfig, opacity: number): boolean {
+  return (
+    Math.abs(opacity - 1) > 0.001 ||
+    style.grayscale !== DEFAULT_BASE_MAP_STYLE.grayscale ||
+    style.saturation !== DEFAULT_BASE_MAP_STYLE.saturation ||
+    style.brightness !== DEFAULT_BASE_MAP_STYLE.brightness ||
+    style.contrast !== DEFAULT_BASE_MAP_STYLE.contrast ||
+    style.sepia !== DEFAULT_BASE_MAP_STYLE.sepia ||
+    style.hueRotate !== DEFAULT_BASE_MAP_STYLE.hueRotate
+  );
+}
 
 export type RasterOverlayKind = 'geotiff' | 'mbtiles';
 

@@ -144,6 +144,50 @@ async function validatePublicHttpsUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
+function tileToMercatorBbox(z: number, x: number, y: number): string {
+  const originShift = 20037508.342789244;
+  const tileSpan = (2 * originShift) / Math.pow(2, z);
+  const xmin = -originShift + x * tileSpan;
+  const xmax = xmin + tileSpan;
+  const ymax = originShift - y * tileSpan;
+  const ymin = ymax - tileSpan;
+  return `${xmin},${ymin},${xmax},${ymax}`;
+}
+
+function buildUsgs3DepWmsUrl(layerName: string, z: number, x: number, y: number): string {
+  const bbox = tileToMercatorBbox(z, x, y);
+  return `https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=${encodeURIComponent(layerName)}&STYLES=&CRS=EPSG:3857&BBOX=${bbox}&WIDTH=256&HEIGHT=256&FORMAT=image/jpeg`;
+}
+
+function buildArcGisDynamicOverlayUrl(serviceBaseUrl: string, z: number, x: number, y: number): string {
+  const bbox = tileToMercatorBbox(z, x, y);
+  return `${serviceBaseUrl}/export?bbox=${bbox}&bboxSR=3857&imageSR=3857&size=256,256&dpi=96&format=png32&transparent=true&f=image`;
+}
+
+const USGS_3DEP_DYNAMIC_SOURCES = new Set([
+  'usgs-hillshade-multidirectional',
+  'usgs-hillshade-gray',
+  'usgs-hillshade-tinted',
+  'usgs-slope-map',
+]);
+
+const USGS_CARTO_DYNAMIC_SOURCES = new Set([
+  'usgs-transportation',
+  'usgs-nhd',
+  'usgs-contours',
+  'usgs-geonames',
+  'usgs-govunits',
+  'usgs-structures',
+  'usgs-wbd',
+  'usgs-map-indices',
+]);
+
+function getTileTimeoutMs(source: string, defaultMs: number): number {
+  if (USGS_3DEP_DYNAMIC_SOURCES.has(source)) return 25000;
+  if (USGS_CARTO_DYNAMIC_SOURCES.has(source)) return 16000;
+  return defaultMs;
+}
+
 function buildAllowlistedTileUrl(source: string, z: number, x: number, y: number): string | null {
   const shard4 = (x + y) % 4;
   const shard3 = ['a', 'b', 'c'][(x + y) % 3];
@@ -160,12 +204,43 @@ function buildAllowlistedTileUrl(source: string, z: number, x: number, y: number
     }
     case 'usgs-topo':
       return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-imagery-only':
+      return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-shaded-relief':
+      return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/${z}/${y}/${x}`;
     case 'usgs-scanned-quads':
       return `https://services.arcgisonline.com/arcgis/rest/services/USA_Topo_Maps/MapServer/tile/${z}/${y}/${x}`;
     case 'usgs-imagery-topo':
       // USGS retired USGSImageryTopo on Nov 16, 2026; use active USGSImageryOnly as base
       // (composited with USGS hydrography, roads, and place labels in fetchUsgsImageryTopoTile)
       return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-hillshade-multidirectional':
+      return buildUsgs3DepWmsUrl('3DEPElevation:Hillshade Multidirectional', z, x, y);
+    case 'usgs-hillshade-gray':
+      return buildUsgs3DepWmsUrl('3DEPElevation:Hillshade Gray', z, x, y);
+    case 'usgs-hillshade-tinted':
+      return buildUsgs3DepWmsUrl('3DEPElevation:Hillshade Elevation Tinted', z, x, y);
+    case 'usgs-slope-map':
+      return buildUsgs3DepWmsUrl('3DEPElevation:Slope Map', z, x, y);
+    // Transparent USGS National Map Overlays
+    case 'usgs-hydro':
+      return `https://basemap.nationalmap.gov/arcgis/rest/services/USGSHydroCached/MapServer/tile/${z}/${y}/${x}`;
+    case 'usgs-nhd':
+      return buildArcGisDynamicOverlayUrl('https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer', z, x, y);
+    case 'usgs-transportation':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/transportation/MapServer', z, x, y);
+    case 'usgs-contours':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer', z, x, y);
+    case 'usgs-geonames':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer', z, x, y);
+    case 'usgs-govunits':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/govunits/MapServer', z, x, y);
+    case 'usgs-structures':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/structures/MapServer', z, x, y);
+    case 'usgs-wbd':
+      return buildArcGisDynamicOverlayUrl('https://hydro.nationalmap.gov/arcgis/rest/services/wbd/MapServer', z, x, y);
+    case 'usgs-map-indices':
+      return buildArcGisDynamicOverlayUrl('https://carto.nationalmap.gov/arcgis/rest/services/map_indices/MapServer', z, x, y);
     case 'opentopomap':
       return `https://${shard3}.tile.opentopomap.org/${z}/${x}/${y}.png`;
     default:
@@ -290,7 +365,8 @@ app.get('/api/tiles/:source/:z/:x/:y', async (req, res) => {
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10000);
+  const timeoutMs = getTileTimeoutMs(source, 10000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     if (source === 'usgs-imagery-topo') {
       const result = await fetchUsgsImageryTopoTile(z, x, y, controller.signal);
@@ -326,6 +402,10 @@ app.get('/api/tiles/:source/:z/:x/:y', async (req, res) => {
       return;
     }
     const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!contentType.toLowerCase().startsWith('image/')) {
+      res.status(502).json({ error: 'Upstream tile server returned a non-image response.' });
+      return;
+    }
     const buffer = Buffer.from(await upstream.arrayBuffer());
     setCachedTile(cacheKey, { buffer, contentType, ts: Date.now() });
     res.setHeader('Content-Type', contentType);
@@ -884,7 +964,8 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
       const reqController = new AbortController();
       const onParentAbort = () => reqController.abort();
       signal.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => reqController.abort(), 12000);
+      const timeoutMs = getTileTimeoutMs(sourceId, 12000);
+      const timer = setTimeout(() => reqController.abort(), timeoutMs);
 
       try {
         const upstream = await fetch(url, {
@@ -894,7 +975,7 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
         });
         if (upstream.ok) {
           const contentType = upstream.headers.get('content-type') || '';
-          if (!isCustom || contentType.startsWith('image/')) {
+          if (contentType.toLowerCase().startsWith('image/')) {
             const buf = Buffer.from(await upstream.arrayBuffer());
             if (buf.length >= 20) {
               baseBuf = buf;
