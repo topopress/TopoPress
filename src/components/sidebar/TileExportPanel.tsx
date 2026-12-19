@@ -5,6 +5,8 @@ import { calculateAreaSqKm, enumerateTilesForBbox, formatBytes } from '../../uti
 
 interface TileExportPanelProps {
   baseSources: BaseLayerSource[];
+  baseOpacity: number;
+  visibleForegroundLayers: BaseLayerSource[];
   config: TileExportConfig;
   onChange: (patch: Partial<TileExportConfig>) => void;
   aoiBounds: BoundingBox | null;
@@ -28,6 +30,8 @@ const MAX_LOCAL_CACHE_TILES = 5000;
 
 export function TileExportPanel({
   baseSources,
+  baseOpacity,
+  visibleForegroundLayers,
   config,
   onChange,
   aoiBounds,
@@ -48,6 +52,14 @@ export function TileExportPanel({
   const nativeMaxZoom = selectedSource?.maxZoom ?? 18;
   const maxAllowedZoom = MAX_MBTILES_ZOOM;
 
+  const isBaseTransparent = baseOpacity <= 0.001;
+  const bakeForegrounds = config.bakeForegroundLayers !== false;
+  const activeForegroundCount = bakeForegrounds ? visibleForegroundLayers.length : 0;
+  const activeRasterCount = config.bakeRasters ? visibleRasterCount : 0;
+  const hasNothingToExport =
+    isBaseTransparent && activeForegroundCount === 0 && activeRasterCount === 0;
+  const willExportPng = baseOpacity < 0.999 || selectedSource?.format === 'png';
+
   const tileStats = aoiBounds
     ? enumerateTilesForBbox(aoiBounds, config.minZoom, config.maxZoom, 1)
     : { totalCount: 0 };
@@ -56,11 +68,11 @@ export function TileExportPanel({
     ? enumerateTilesForBbox(aoiBounds, config.kmzZoom, config.kmzZoom, 1)
     : { totalCount: 0 };
 
-  const estBytes = tileStats.totalCount * (selectedSource?.format === 'png' ? 38000 : 22000);
+  const estBytes = tileStats.totalCount * (willExportPng ? 38000 : 22000);
   const estKmzBytes = estimateKmzSizeBytes(kmzStats.totalCount);
   const tooManyMbtiles = tileStats.totalCount > MAX_MBTILES_TILES;
   const tooManyLocalTiles = tileStats.totalCount > MAX_LOCAL_CACHE_TILES;
-  const exceedsNativeZoom = config.maxZoom > nativeMaxZoom;
+  const exceedsNativeZoom = !isBaseTransparent && config.maxZoom > nativeMaxZoom;
   const tooManyKmzTiles = kmzStats.totalCount > MAX_KMZ_TILES;
 
   return (
@@ -148,6 +160,23 @@ export function TileExportPanel({
           />
         </div>
 
+        {visibleForegroundLayers.length > 0 && (
+          <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={bakeForegrounds}
+              onChange={(e) => onChange({ bakeForegroundLayers: e.target.checked })}
+              className="mt-0.5 accent-blue-700 dark:accent-blue-500 cursor-pointer"
+            />
+            <span>
+              Bake {visibleForegroundLayers.length} foreground layer{visibleForegroundLayers.length > 1 ? 's' : ''} into MBTiles &amp; KMZ{' '}
+              <span className="text-slate-500 dark:text-slate-400">
+                ({visibleForegroundLayers.map((l) => l.name).join(', ')})
+              </span>
+            </span>
+          </label>
+        )}
+
         {visibleRasterCount > 0 && (
           <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
             <input
@@ -160,6 +189,18 @@ export function TileExportPanel({
               Bake {visibleRasterCount} visible imagery overlay{visibleRasterCount > 1 ? 's' : ''} into MBTiles &amp; KMZ exports
             </span>
           </label>
+        )}
+
+        {isBaseTransparent && (
+          hasNothingToExport ? (
+            <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded px-2.5 py-1.5">
+              Background base opacity is 0% (transparent). Enable at least one foreground layer or imagery overlay to export transparent PNG tiles.
+            </p>
+          ) : (
+            <p className="text-[11px] text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded px-2.5 py-1.5">
+              Background base opacity is 0% (transparent) — MBTiles will export as transparent PNG overlay tiles.
+            </p>
+          )
         )}
       </div>
 
@@ -229,7 +270,7 @@ export function TileExportPanel({
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
-            disabled={!aoiBounds || tooManyLocalTiles || isBusy}
+            disabled={!aoiBounds || tooManyLocalTiles || hasNothingToExport || isBusy}
             onClick={onDownloadOfflineOnly}
             className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
           >
@@ -238,7 +279,7 @@ export function TileExportPanel({
           </button>
           <button
             type="button"
-            disabled={!aoiBounds || tooManyMbtiles || isBusy}
+            disabled={!aoiBounds || tooManyMbtiles || hasNothingToExport || isBusy}
             onClick={onDownloadAndExportMbtiles}
             className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-45 rounded-md transition-colors cursor-pointer"
           >

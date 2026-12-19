@@ -589,6 +589,7 @@ export interface TileExportConfig {
   kmzIncludeContourLabels: boolean;
   kmzZoom: number;
   bakeRasters: boolean;
+  bakeForegroundLayers?: boolean;
 }
 
 export type ParcelSourceScope = 'county' | 'state' | 'openland' | 'custom';

@@ -376,7 +376,7 @@ export function LayersPanel({
                   <input
                     id="base-opacity"
                     type="range"
-                    min={0.1}
+                    min={0}
                     max={1}
                     step={0.05}
                     value={baseOpacity}

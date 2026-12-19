@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import sharp from 'sharp';
+import sharp, { type OverlayOptions } from 'sharp';
 import initSqlJs from 'sql.js';
 import {
   generateContours,
@@ -1109,6 +1109,183 @@ app.get('/api/geocode', async (req, res) => {
   }
 });
 
+let cachedTransparentTile256Png: Buffer | null = null;
+async function getTransparentTile256Png(): Promise<Buffer> {
+  if (!cachedTransparentTile256Png) {
+    cachedTransparentTile256Png = await sharp({
+      create: {
+        width: 256,
+        height: 256,
+        channels: 4,
+        background: { r: 0, g: 0, b: 0, alpha: 0 },
+      },
+    })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+  }
+  return cachedTransparentTile256Png;
+}
+
+function isEmptyTransparentBuf(buf: Buffer | null): boolean {
+  if (!buf || buf.length === 0) return true;
+  if (buf === TRANSPARENT_PNG) return true;
+  if (buf.length === TRANSPARENT_PNG.length && buf.equals(TRANSPARENT_PNG)) return true;
+  return false;
+}
+
+async function applyOpacityToTileRgba(
+  buf: Buffer,
+  opacity: number
+): Promise<{ input: Buffer; raw: { width: 256; height: 256; channels: 4 } }> {
+  const { data } = await sharp(buf)
+    .resize(256, 256, { fit: 'fill' })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const clamped = Math.max(0, Math.min(1, opacity));
+  if (clamped < 0.999) {
+    for (let i = 3; i < data.length; i += 4) {
+      data[i] = Math.round(data[i] * clamped);
+    }
+  }
+  return { input: data, raw: { width: 256, height: 256, channels: 4 } };
+}
+
+interface MbtilesSourceSpec {
+  sourceId: string;
+  customTemplate: string;
+  isCustom: boolean;
+  maxZoom: number;
+  opacity: number;
+}
+
+async function fetchTileForMbtilesSpec(
+  spec: MbtilesSourceSpec,
+  z: number,
+  x: number,
+  y: number,
+  signal: AbortSignal
+): Promise<Buffer | null> {
+  const fetchZoom = Math.min(z, spec.maxZoom);
+  const shift = z - fetchZoom;
+  const fx = x >> shift;
+  const fy = y >> shift;
+
+  let rawBuf: Buffer | null = null;
+  let url: string | null = null;
+
+  if (spec.isCustom) {
+    const tmsY = (1 << fetchZoom) - 1 - fy;
+    url = spec.customTemplate
+      .replaceAll('{z}', String(fetchZoom))
+      .replaceAll('{x}', String(fx))
+      .replaceAll('{y}', String(fy))
+      .replaceAll('{-y}', String(tmsY))
+      .replaceAll('{s}', ['a', 'b', 'c'][(fx + fy) % 3]);
+  } else {
+    const cacheKey = `${spec.sourceId}/${fetchZoom}/${fx}/${fy}`;
+    const cached = getCachedTile(cacheKey);
+    if (cached) {
+      rawBuf = cached.buffer;
+    } else {
+      url = buildAllowlistedTileUrl(spec.sourceId, fetchZoom, fx, fy);
+    }
+  }
+
+  if (!rawBuf && !spec.isCustom && isDynamicMetatileSource(spec.sourceId)) {
+    if (!signal.aborted) {
+      const metaTile = await fetchDynamicMetatileTile(spec.sourceId, fetchZoom, fx, fy);
+      if (metaTile) {
+        rawBuf = metaTile.buffer;
+      }
+    }
+  } else if (!rawBuf && !spec.isCustom && spec.sourceId === 'usgs-imagery-topo') {
+    const reqController = new AbortController();
+    const onParentAbort = () => reqController.abort();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => reqController.abort(), 12000);
+    try {
+      const result = await fetchUsgsImageryTopoTile(fetchZoom, fx, fy, reqController.signal);
+      if (result.status === 'ok') {
+        rawBuf = result.buffer;
+      } else if (result.status === 'not-found') {
+        rawBuf = TRANSPARENT_PNG;
+      }
+    } catch {
+      rawBuf = null;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onParentAbort);
+    }
+  } else if (!rawBuf && url) {
+    const reqController = new AbortController();
+    const onParentAbort = () => reqController.abort();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+    const timeoutMs = getTileTimeoutMs(spec.sourceId, 12000);
+    const timer = setTimeout(() => reqController.abort(), timeoutMs);
+
+    try {
+      const upstream = await fetch(url, {
+        signal: reqController.signal,
+        redirect: spec.isCustom ? 'error' : 'follow',
+        headers: TILE_FETCH_HEADERS,
+      });
+      if (upstream.status === 404 || upstream.status === 204) {
+        rawBuf = TRANSPARENT_PNG;
+      } else if (upstream.ok) {
+        const contentType = upstream.headers.get('content-type') || '';
+        if (contentType.toLowerCase().startsWith('image/')) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.length >= 20) {
+            rawBuf = buf;
+            if (!spec.isCustom) {
+              setCachedTile(`${spec.sourceId}/${fetchZoom}/${fx}/${fy}`, {
+                buffer: buf,
+                contentType: contentType || 'image/png',
+                ts: Date.now(),
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      rawBuf = null;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  if (!rawBuf || isEmptyTransparentBuf(rawBuf)) {
+    return rawBuf;
+  }
+
+  // If exporting above this layer's native maxZoom, crop the exact sub-tile quadrant
+  if (shift > 0) {
+    try {
+      const scale = 1 << shift;
+      const subX = x - (fx << shift);
+      const subY = y - (fy << shift);
+      const meta = await sharp(rawBuf).metadata();
+      const srcW = meta.width ?? 256;
+      const srcH = meta.height ?? 256;
+      const left = Math.max(0, Math.floor((subX * srcW) / scale));
+      const top = Math.max(0, Math.floor((subY * srcH) / scale));
+      const cropW = Math.max(1, Math.min(srcW - left, Math.ceil(srcW / scale)));
+      const cropH = Math.max(1, Math.min(srcH - top, Math.ceil(srcH / scale)));
+      return await sharp(rawBuf)
+        .extract({ left, top, width: cropW, height: cropH })
+        .resize(256, 256, { fit: 'fill' })
+        .png({ compressionLevel: 4, adaptiveFiltering: false })
+        .toBuffer();
+    } catch {
+      return rawBuf;
+    }
+  }
+
+  return rawBuf;
+}
+
 // Streaming disk-backed MBTiles 1.3 export job (supports up to 50,000 tiles and zoom level 20)
 app.post('/api/export/mbtiles/start', async (req, res) => {
   const body = req.body ?? {};
@@ -1121,9 +1298,13 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
   const maxZoom = Number.parseInt(String(body.maxZoom ?? ''), 10);
   const sourceId = typeof body.sourceId === 'string' ? body.sourceId : '';
   const customTemplate = typeof body.customTemplate === 'string' ? body.customTemplate.trim() : '';
-  const format = body.format === 'png' ? 'png' : 'jpg';
+  const rawBaseMaxZoom = Number.parseInt(String(body.baseMaxZoom ?? '20'), 10);
+  const baseMaxZoom = Number.isInteger(rawBaseMaxZoom) ? Math.max(1, Math.min(20, rawBaseMaxZoom)) : 20;
+  const rawBaseOpacity = body.baseOpacity !== undefined ? Number(body.baseOpacity) : 1;
+  const baseOpacity = Number.isFinite(rawBaseOpacity) ? Math.max(0, Math.min(1, rawBaseOpacity)) : 1;
   const name = typeof body.name === 'string' ? body.name : 'TopoPress Map';
   const description = typeof body.description === 'string' ? body.description : 'Exported with TopoPress';
+
   const rawOverlays = Array.isArray(body.rasterOverlays) ? body.rasterOverlays : [];
   const rasterOverlays: OverlayBakeSpec[] = [];
   for (const item of rawOverlays.slice(0, 12)) {
@@ -1139,6 +1320,51 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
       });
     }
   }
+
+  const rawFgLayers = Array.isArray(body.foregroundLayers) ? body.foregroundLayers : [];
+  const foregroundLayers: MbtilesSourceSpec[] = [];
+  for (const fg of rawFgLayers.slice(0, 12)) {
+    if (!fg || typeof fg !== 'object') continue;
+    const fgSourceId = typeof fg.sourceId === 'string' ? fg.sourceId : '';
+    const fgTemplate = typeof fg.customTemplate === 'string' ? fg.customTemplate.trim() : '';
+    const fgOp = Number(fg.opacity);
+    const opacity = Number.isFinite(fgOp) ? Math.max(0, Math.min(1, fgOp)) : 1;
+    if (opacity <= 0) continue;
+    const fgMz = Number.parseInt(String(fg.maxZoom ?? '18'), 10);
+    const maxZ = Number.isInteger(fgMz) ? Math.max(1, Math.min(20, fgMz)) : 18;
+    const fgIsCustom = Boolean(fgTemplate);
+    if (fgIsCustom) {
+      try {
+        const subdomains = fgTemplate.includes('{s}') ? ['a', 'b', 'c'] : ['a'];
+        for (const s of subdomains) {
+          const sample = fgTemplate
+            .replaceAll('{z}', '1')
+            .replaceAll('{x}', '0')
+            .replaceAll('{y}', '0')
+            .replaceAll('{-y}', '1')
+            .replaceAll('{s}', s);
+          await validatePublicHttpsUrl(sample);
+        }
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid foreground custom tile URL.' });
+        return;
+      }
+    } else if (!buildAllowlistedTileUrl(fgSourceId, 1, 0, 0)) {
+      continue;
+    }
+    foregroundLayers.push({
+      sourceId: fgSourceId,
+      customTemplate: fgTemplate,
+      isCustom: fgIsCustom,
+      maxZoom: maxZ,
+      opacity,
+    });
+  }
+
+  // Automatically export transparent PNG tiles whenever the background is transparent or translucent
+  const needsAlpha = baseOpacity < 0.999 || body.format === 'png';
+  const format: 'png' | 'jpg' = needsAlpha ? 'png' : 'jpg';
+  const mbtilesType: 'baselayer' | 'overlay' = baseOpacity <= 0.001 ? 'overlay' : 'baselayer';
 
   if (
     !Number.isFinite(north) ||
@@ -1168,26 +1394,41 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
   }
 
   const isCustom = Boolean(customTemplate);
-  if (isCustom) {
-    try {
-      const subdomains = customTemplate.includes('{s}') ? ['a', 'b', 'c'] : ['a'];
-      for (const s of subdomains) {
-        const sample = customTemplate
-          .replaceAll('{z}', '1')
-          .replaceAll('{x}', '0')
-          .replaceAll('{y}', '0')
-          .replaceAll('{-y}', '1')
-          .replaceAll('{s}', s);
-        await validatePublicHttpsUrl(sample);
+  if (baseOpacity > 0.001) {
+    if (isCustom) {
+      try {
+        const subdomains = customTemplate.includes('{s}') ? ['a', 'b', 'c'] : ['a'];
+        for (const s of subdomains) {
+          const sample = customTemplate
+            .replaceAll('{z}', '1')
+            .replaceAll('{x}', '0')
+            .replaceAll('{y}', '0')
+            .replaceAll('{-y}', '1')
+            .replaceAll('{s}', s);
+          await validatePublicHttpsUrl(sample);
+        }
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid custom tile URL.' });
+        return;
       }
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid custom tile URL.' });
+    } else if (!buildAllowlistedTileUrl(sourceId, 1, 0, 0)) {
+      res.status(400).json({ error: 'Unsupported built-in tile source.' });
       return;
     }
-  } else if (!buildAllowlistedTileUrl(sourceId, 1, 0, 0)) {
-    res.status(400).json({ error: 'Unsupported built-in tile source.' });
+  } else if (foregroundLayers.length === 0 && rasterOverlays.length === 0) {
+    res.status(400).json({
+      error: 'Background layer opacity is 0% and no foreground or imagery overlays are active.',
+    });
     return;
   }
+
+  const baseSpec: MbtilesSourceSpec = {
+    sourceId,
+    customTemplate,
+    isCustom,
+    maxZoom: baseMaxZoom,
+    opacity: baseOpacity,
+  };
 
   const fetchTileBuffer = async (
     z: number,
@@ -1195,86 +1436,115 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
     y: number,
     signal: AbortSignal
   ): Promise<Buffer | null> => {
-    let baseBuf: Buffer | null = null;
-    let url: string | null = null;
-    if (isCustom) {
-      const tmsY = (1 << z) - 1 - y;
-      url = customTemplate
-        .replaceAll('{z}', String(z))
-        .replaceAll('{x}', String(x))
-        .replaceAll('{y}', String(y))
-        .replaceAll('{-y}', String(tmsY))
-        .replaceAll('{s}', ['a', 'b', 'c'][(x + y) % 3]);
-    } else {
-      const cacheKey = `${sourceId}/${z}/${x}/${y}`;
-      const cached = getCachedTile(cacheKey);
-      if (cached) {
-        baseBuf = cached.buffer;
-      } else {
-        url = buildAllowlistedTileUrl(sourceId, z, x, y);
+    const basePromise =
+      baseOpacity > 0.001
+        ? fetchTileForMbtilesSpec(baseSpec, z, x, y, signal)
+        : Promise.resolve<Buffer | null>(null);
+
+    const fgPromises = foregroundLayers.map((fg) => fetchTileForMbtilesSpec(fg, z, x, y, signal));
+
+    const [rawBaseBuf, ...fgBufs] = await Promise.all([basePromise, ...fgPromises]);
+    const validBaseBuf = isEmptyTransparentBuf(rawBaseBuf) ? null : rawBaseBuf;
+
+    // Fast path: full-opacity background only, no foreground layers
+    if (baseOpacity >= 0.999 && foregroundLayers.length === 0) {
+      if (rasterOverlays.length > 0) {
+        try {
+          return await compositeOverlaysOnTile(validBaseBuf, format, z, x, y, rasterOverlays);
+        } catch {
+          return validBaseBuf;
+        }
+      }
+      return validBaseBuf;
+    }
+
+    // Fast path: transparent background (0%) + single 100%-opacity PNG foreground layer + no GeoTIFFs
+    if (
+      baseOpacity <= 0.001 &&
+      foregroundLayers.length === 1 &&
+      foregroundLayers[0].opacity >= 0.999 &&
+      rasterOverlays.length === 0
+    ) {
+      const onlyBuf = fgBufs[0];
+      if (!onlyBuf || isEmptyTransparentBuf(onlyBuf)) {
+        return await getTransparentTile256Png();
+      }
+      try {
+        const meta = await sharp(onlyBuf).metadata();
+        if (meta.format === 'png' && meta.width === 256 && meta.height === 256) {
+          return onlyBuf;
+        }
+        return await sharp(onlyBuf)
+          .resize(256, 256, { fit: 'fill' })
+          .ensureAlpha()
+          .png({ compressionLevel: 5 })
+          .toBuffer();
+      } catch {
+        return onlyBuf;
       }
     }
-    if (!baseBuf && !isCustom && isDynamicMetatileSource(sourceId)) {
-      if (!signal.aborted) {
-        const metaTile = await fetchDynamicMetatileTile(sourceId, z, x, y);
-        if (metaTile) {
-          baseBuf = metaTile.buffer;
-        }
-      }
-    } else if (!baseBuf && !isCustom && sourceId === 'usgs-imagery-topo') {
-      const reqController = new AbortController();
-      const onParentAbort = () => reqController.abort();
-      signal.addEventListener('abort', onParentAbort, { once: true });
-      const timer = setTimeout(() => reqController.abort(), 12000);
-      try {
-        const result = await fetchUsgsImageryTopoTile(z, x, y, reqController.signal);
-        if (result.status === 'ok') {
-          baseBuf = result.buffer;
-        }
-      } catch {
-        baseBuf = null;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onParentAbort);
-      }
-    } else if (!baseBuf && url) {
-      const reqController = new AbortController();
-      const onParentAbort = () => reqController.abort();
-      signal.addEventListener('abort', onParentAbort, { once: true });
-      const timeoutMs = getTileTimeoutMs(sourceId, 12000);
-      const timer = setTimeout(() => reqController.abort(), timeoutMs);
 
-      try {
-        const upstream = await fetch(url, {
-          signal: reqController.signal,
-          redirect: isCustom ? 'error' : 'follow',
-          headers: TILE_FETCH_HEADERS,
-        });
-        if (upstream.ok) {
-          const contentType = upstream.headers.get('content-type') || '';
-          if (contentType.toLowerCase().startsWith('image/')) {
-            const buf = Buffer.from(await upstream.arrayBuffer());
-            if (buf.length >= 20) {
-              baseBuf = buf;
-            }
-          }
-        }
-      } catch {
-        baseBuf = null;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onParentAbort);
+    // General multi-layer compositing path (background + foreground stack with per-layer opacity)
+    const compositeInputs: OverlayOptions[] = [];
+
+    if (validBaseBuf && baseOpacity > 0.001) {
+      if (baseOpacity < 0.999) {
+        const tinted = await applyOpacityToTileRgba(validBaseBuf, baseOpacity);
+        compositeInputs.push({ ...tinted, blend: 'over' });
+      } else {
+        const resizedBase = await sharp(validBaseBuf)
+          .resize(256, 256, { fit: 'fill' })
+          .ensureAlpha()
+          .png({ compressionLevel: 2, adaptiveFiltering: false })
+          .toBuffer();
+        compositeInputs.push({ input: resizedBase, blend: 'over' });
+      }
+    }
+
+    for (let i = 0; i < foregroundLayers.length; i++) {
+      const fgBuf = fgBufs[i];
+      if (!fgBuf || isEmptyTransparentBuf(fgBuf)) continue;
+      const fgOp = foregroundLayers[i].opacity;
+      if (fgOp < 0.999) {
+        const tinted = await applyOpacityToTileRgba(fgBuf, fgOp);
+        compositeInputs.push({ ...tinted, blend: 'over' });
+      } else {
+        const normalized = await sharp(fgBuf)
+          .resize(256, 256, { fit: 'fill' })
+          .ensureAlpha()
+          .png({ compressionLevel: 2, adaptiveFiltering: false })
+          .toBuffer();
+        compositeInputs.push({ input: normalized, blend: 'over' });
+      }
+    }
+
+    let stackedBuf: Buffer | null = null;
+    if (compositeInputs.length === 0) {
+      stackedBuf = format === 'png' ? await getTransparentTile256Png() : null;
+    } else {
+      const canvasBg =
+        format === 'png'
+          ? { r: 0, g: 0, b: 0, alpha: 0 }
+          : { r: 241, g: 245, b: 249, alpha: 1 };
+      let pipeline = sharp({
+        create: { width: 256, height: 256, channels: 4, background: canvasBg },
+      }).composite(compositeInputs);
+
+      if (format === 'png') {
+        stackedBuf = await pipeline.png({ compressionLevel: 5 }).toBuffer();
+      } else {
+        stackedBuf = await pipeline.flatten({ background: '#f1f5f9' }).jpeg({ quality: 88 }).toBuffer();
       }
     }
 
     if (rasterOverlays.length > 0) {
       try {
-        return await compositeOverlaysOnTile(baseBuf, format, z, x, y, rasterOverlays);
+        return await compositeOverlaysOnTile(stackedBuf, format, z, x, y, rasterOverlays);
       } catch {
-        return baseBuf;
+        return stackedBuf;
       }
     }
-    return baseBuf;
+    return stackedBuf;
   };
 
   try {
@@ -1285,6 +1555,7 @@ app.post('/api/export/mbtiles/start', async (req, res) => {
         sourceId,
         customTemplate: isCustom ? customTemplate : undefined,
         format,
+        type: mbtilesType,
         bounds: { north, south, east, west },
         minZoom,
         maxZoom,

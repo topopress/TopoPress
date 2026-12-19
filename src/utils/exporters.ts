@@ -843,36 +843,40 @@ export async function renderPrintSheetCanvas(
   let completed = 0;
   const images: Array<{ x: number; y: number; img: HTMLImageElement }> = [];
 
-  await runWithConcurrency(tileCoords, 6, async (tc) => {
-    const url = buildProxyTileUrl(baseLayer, zoomUsed, tc.x, tc.y);
-    const img = await fetchImageFromUrl(url);
-    if (img) {
-      images.push({ x: tc.x, y: tc.y, img });
+  if (baseOpacity > 0.001) {
+    await runWithConcurrency(tileCoords, 6, async (tc) => {
+      const url = buildProxyTileUrl(baseLayer, zoomUsed, tc.x, tc.y);
+      const img = await fetchImageFromUrl(url);
+      if (img) {
+        images.push({ x: tc.x, y: tc.y, img });
+      }
+      completed++;
+      const pct = 5 + Math.round((completed / Math.max(1, tileCoords.length)) * 75);
+      onProgress?.(pct, `Compositing tiles (${completed}/${tileCoords.length})...`);
+    });
+
+    // Composite base tiles clipped cleanly to map neatline (with optional base map styling filter)
+    const baseFilter = buildBaseMapCssFilter(baseMapStyle);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mapX, mapY, mapW, mapH);
+    ctx.clip();
+    ctx.globalAlpha = baseOpacity;
+    if (baseFilter !== 'none') {
+      ctx.filter = baseFilter;
     }
-    completed++;
-    const pct = 5 + Math.round((completed / Math.max(1, tileCoords.length)) * 75);
-    onProgress?.(pct, `Compositing tiles (${completed}/${tileCoords.length})...`);
-  });
 
-  // Composite base tiles clipped cleanly to map neatline (with optional base map styling filter)
-  const baseFilter = buildBaseMapCssFilter(baseMapStyle);
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(mapX, mapY, mapW, mapH);
-  ctx.clip();
-  ctx.globalAlpha = baseOpacity;
-  if (baseFilter !== 'none') {
-    ctx.filter = baseFilter;
+    for (const item of images) {
+      const dx = mapX + ((item.x - nwTileF.x) / tileSpanX) * mapW;
+      const dy = mapY + ((item.y - nwTileF.y) / tileSpanY) * mapH;
+      const dw = (1 / tileSpanX) * mapW + 0.75; // +0.75px prevents hairline seams
+      const dh = (1 / tileSpanY) * mapH + 0.75;
+      ctx.drawImage(item.img, dx, dy, dw, dh);
+    }
+    ctx.restore();
+  } else {
+    onProgress?.(78, 'Skipping 0% transparent background base layer…');
   }
-
-  for (const item of images) {
-    const dx = mapX + ((item.x - nwTileF.x) / tileSpanX) * mapW;
-    const dy = mapY + ((item.y - nwTileF.y) / tileSpanY) * mapH;
-    const dw = (1 / tileSpanX) * mapW + 0.75; // +0.75px prevents hairline seams
-    const dh = (1 / tileSpanY) * mapH + 0.75;
-    ctx.drawImage(item.img, dx, dy, dw, dh);
-  }
-  ctx.restore();
 
   // Composite foreground base / USGS overlay layers above the background base tiles
   const activeForegrounds = foregroundBaseLayers.filter((fg) => fg.opacity > 0);
@@ -1786,6 +1790,8 @@ export interface DownloadTilesOptions {
   minZoom: number;
   maxZoom: number;
   packageName: string;
+  baseOpacity?: number;
+  foregroundBaseLayers?: Array<{ source: BaseLayerSource; opacity: number }>;
   rasterOverlays?: RasterOverlay[];
   onProgress?: (completed: number, total: number) => void;
   signal?: AbortSignal;
@@ -1794,8 +1800,18 @@ export interface DownloadTilesOptions {
 export async function downloadAndSaveTileSet(
   options: DownloadTilesOptions
 ): Promise<DownloadedTileSet> {
-  const { bounds, source, minZoom, maxZoom, packageName, rasterOverlays = [], onProgress, signal } =
-    options;
+  const {
+    bounds,
+    source,
+    minZoom,
+    maxZoom,
+    packageName,
+    baseOpacity = 1,
+    foregroundBaseLayers = [],
+    rasterOverlays = [],
+    onProgress,
+    signal,
+  } = options;
   const { tiles, totalCount } = enumerateTilesForBbox(bounds, minZoom, maxZoom, 5000);
 
   if (totalCount === 0) {
@@ -1807,9 +1823,21 @@ export async function downloadAndSaveTileSet(
     );
   }
 
+  const activeForegrounds = foregroundBaseLayers.filter((fg) => fg.opacity > 0);
   const activeRasters = rasterOverlays.filter(
     (r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds)
   );
+
+  if (baseOpacity <= 0.001 && activeForegrounds.length === 0 && activeRasters.length === 0) {
+    throw new Error(
+      'Background layer opacity is 0% and no foreground or imagery overlays are active.'
+    );
+  }
+
+  const outputFormat: 'png' | 'jpg' =
+    baseOpacity < 0.999 || source.format === 'png' ? 'png' : 'jpg';
+  const outputMime = outputFormat === 'png' ? 'image/png' : 'image/jpeg';
+  const needsCanvasComposite = baseOpacity < 0.999 || activeForegrounds.length > 0;
 
   const fetched: Array<{ z: number; x: number; y: number; blob: Blob }> = [];
   let sizeBytes = 0;
@@ -1820,16 +1848,19 @@ export async function downloadAndSaveTileSet(
     6,
     async (tc) => {
       if (signal?.aborted) return;
-      const url = buildProxyTileUrl(source, tc.z, tc.x, tc.y);
+
       let baseBlob: Blob | null = null;
-      try {
-        const res = await fetch(url, { signal });
-        if (res.ok) {
-          const blob = await res.blob();
-          if (blob.size > 0) baseBlob = blob;
+      if (baseOpacity > 0.001) {
+        const url = buildProxyTileUrl(source, tc.z, tc.x, tc.y);
+        try {
+          const res = await fetch(url, { signal });
+          if (res.ok) {
+            const blob = await res.blob();
+            if (blob.size > 0) baseBlob = blob;
+          }
+        } catch {
+          // Ignore single tile transient error
         }
-      } catch {
-        // Ignore single tile transient error
       }
 
       // Bake overlapping GeoTIFF imagery into cached tile when active
@@ -1839,8 +1870,54 @@ export async function downloadAndSaveTileSet(
         : [];
 
       let finalBlob = baseBlob;
-      if (overlappingRasters.length > 0) {
+
+      // Fast path: 0% transparent background + single 100%-opacity foreground at native zoom + no GeoTIFFs
+      if (
+        baseOpacity <= 0.001 &&
+        activeForegrounds.length === 1 &&
+        activeForegrounds[0].opacity >= 0.999 &&
+        activeForegrounds[0].source.format === 'png' &&
+        tc.z <= activeForegrounds[0].source.maxZoom &&
+        overlappingRasters.length === 0
+      ) {
         try {
+          const fgRes = await fetch(
+            buildProxyTileUrl(activeForegrounds[0].source, tc.z, tc.x, tc.y),
+            { signal }
+          );
+          if (fgRes.ok) {
+            const fgBlob = await fgRes.blob();
+            if (fgBlob.size > 0) finalBlob = fgBlob;
+          }
+        } catch {
+          // Fall through to canvas path if needed
+        }
+      } else if (needsCanvasComposite || overlappingRasters.length > 0) {
+        try {
+          const fgDraws: Array<{
+            img: HTMLImageElement;
+            opacity: number;
+            shift: number;
+            subX: number;
+            subY: number;
+          }> = [];
+          for (const fg of activeForegrounds) {
+            const fgZoom = Math.min(tc.z, fg.source.maxZoom);
+            const shift = Math.max(0, tc.z - fgZoom);
+            const fx = tc.x >> shift;
+            const fy = tc.y >> shift;
+            const fgImg = await fetchImageFromUrl(buildProxyTileUrl(fg.source, fgZoom, fx, fy));
+            if (fgImg && fgImg.naturalWidth > 1) {
+              fgDraws.push({
+                img: fgImg,
+                opacity: fg.opacity,
+                shift,
+                subX: tc.x - (fx << shift),
+                subY: tc.y - (fy << shift),
+              });
+            }
+          }
+
           const overlayImgs: Array<{ img: HTMLImageElement; opacity: number }> = [];
           for (const r of overlappingRasters) {
             const ovImg = await fetchImageFromUrl(
@@ -1850,15 +1927,34 @@ export async function downloadAndSaveTileSet(
               overlayImgs.push({ img: ovImg, opacity: r.opacity });
             }
           }
-          if (overlayImgs.length > 0) {
+
+          const shouldRenderCanvas =
+            needsCanvasComposite || overlayImgs.length > 0;
+          if (shouldRenderCanvas) {
             const c = document.createElement('canvas');
             c.width = 256;
             c.height = 256;
             const cctx = c.getContext('2d');
             if (cctx) {
-              if (baseBlob) {
+              if (baseBlob && baseOpacity > 0.001) {
                 const baseImg = await blobToImageBitmapOrImg(baseBlob);
+                cctx.save();
+                cctx.globalAlpha = baseOpacity;
                 cctx.drawImage(baseImg, 0, 0, 256, 256);
+                cctx.restore();
+              }
+              for (const fg of fgDraws) {
+                cctx.save();
+                cctx.globalAlpha = fg.opacity;
+                if (fg.shift === 0) {
+                  cctx.drawImage(fg.img, 0, 0, 256, 256);
+                } else {
+                  const scale = 1 << fg.shift;
+                  const sw = fg.img.naturalWidth / scale;
+                  const sh = fg.img.naturalHeight / scale;
+                  cctx.drawImage(fg.img, fg.subX * sw, fg.subY * sh, sw, sh, 0, 0, 256, 256);
+                }
+                cctx.restore();
               }
               for (const ov of overlayImgs) {
                 cctx.save();
@@ -1866,9 +1962,8 @@ export async function downloadAndSaveTileSet(
                 cctx.drawImage(ov.img, 0, 0, 256, 256);
                 cctx.restore();
               }
-              const mime = source.format === 'png' ? 'image/png' : 'image/jpeg';
               const baked = await new Promise<Blob | null>((resolve) =>
-                c.toBlob((b) => resolve(b), mime, 0.88)
+                c.toBlob((b) => resolve(b), outputMime, 0.88)
               );
               if (baked && baked.size > 0) finalBlob = baked;
             }
@@ -1895,17 +1990,29 @@ export async function downloadAndSaveTileSet(
     throw new Error('No tiles could be fetched from the selected map source.');
   }
 
+  const fgNames = activeForegrounds.map((fg) => fg.source.name).join(' + ');
+  const defaultName =
+    baseOpacity <= 0.001 && fgNames
+      ? `${fgNames} (z${minZoom}-${maxZoom})`
+      : `${source.name} (z${minZoom}-${maxZoom})`;
+  const sourceLabel =
+    baseOpacity <= 0.001 && fgNames
+      ? `${fgNames} (Transparent Overlay)`
+      : activeForegrounds.length > 0
+      ? `${source.name} + ${fgNames}`
+      : source.name;
+
   const tileSet: DownloadedTileSet = {
     id: `tileset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name: packageName.trim() || `${source.name} (z${minZoom}-${maxZoom})`,
+    name: packageName.trim() || defaultName,
     sourceId: source.id,
-    sourceName: source.name,
+    sourceName: sourceLabel,
     bounds,
     minZoom,
     maxZoom,
     tileCount: fetched.length,
     sizeBytes,
-    format: source.format,
+    format: outputFormat,
     createdAt: Date.now(),
     visible: true,
     opacity: 1,
@@ -1976,6 +2083,8 @@ export interface ExportMbtilesJobOptions {
   minZoom: number;
   maxZoom: number;
   packageName: string;
+  baseOpacity?: number;
+  foregroundBaseLayers?: Array<{ source: BaseLayerSource; opacity: number }>;
   rasterOverlays?: RasterOverlay[];
   onProgress?: (pct: number, msg: string) => void;
   signal?: AbortSignal;
@@ -2002,14 +2111,29 @@ export async function exportAoiAsMbtilesJob(
     minZoom,
     maxZoom,
     packageName,
+    baseOpacity = 1,
+    foregroundBaseLayers = [],
     rasterOverlays = [],
     onProgress,
     signal,
   } = options;
-  const exportName = packageName.trim() || `${source.name} (z${minZoom}-${maxZoom})`;
+  const activeForegrounds = foregroundBaseLayers.filter((fg) => fg.opacity > 0);
+  const fgNames = activeForegrounds.map((fg) => fg.source.name).join(' + ');
+  const defaultExportName =
+    baseOpacity <= 0.001 && fgNames
+      ? `${fgNames} (z${minZoom}-${maxZoom})`
+      : `${source.name} (z${minZoom}-${maxZoom})`;
+  const exportName = packageName.trim() || defaultExportName;
+  const layerSummary =
+    baseOpacity <= 0.001 && fgNames
+      ? `${fgNames} (transparent PNG overlay)`
+      : activeForegrounds.length > 0
+      ? `${source.name} + ${fgNames}`
+      : source.name;
   const activeRasters = rasterOverlays
     .filter((r) => r.visible && r.opacity > 0 && boundsIntersect(r.bounds, bounds))
     .map((r) => ({ id: r.id, opacity: r.opacity }));
+  const outputFormat: 'png' | 'jpg' = baseOpacity < 0.999 ? 'png' : source.format;
 
   onProgress?.(1, 'Initializing MBTiles 1.3 export job…');
 
@@ -2019,13 +2143,21 @@ export async function exportAoiAsMbtilesJob(
     signal,
     body: JSON.stringify({
       name: exportName,
-      description: `${source.name} exported from TopoPress (z${minZoom}-z${maxZoom})`,
+      description: `${layerSummary} exported from TopoPress (z${minZoom}-z${maxZoom})`,
       sourceId: source.id,
       customTemplate: source.isCustom ? source.customTemplate : undefined,
-      format: source.format,
+      baseMaxZoom: source.maxZoom,
+      baseOpacity,
+      format: outputFormat,
       bounds,
       minZoom,
       maxZoom,
+      foregroundLayers: activeForegrounds.map((fg) => ({
+        sourceId: fg.source.id,
+        customTemplate: fg.source.isCustom ? fg.source.customTemplate : undefined,
+        maxZoom: fg.source.maxZoom,
+        opacity: fg.opacity,
+      })),
       rasterOverlays: activeRasters,
     }),
   });
@@ -2366,7 +2498,7 @@ export async function exportKmzImagery(options: {
           // Skip invalid cached blob
         }
       }
-    } else if (source) {
+    } else if (source && baseOpacity > 0.001) {
       await runWithConcurrency(blockTileCoords, 8, async (c) => {
         if (signal?.aborted) return;
         const img = await fetchImageFromUrl(buildProxyTileUrl(source, zoom, c.tx, c.ty));

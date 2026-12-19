@@ -116,7 +116,7 @@ export default function App() {
   const [baseOpacity, setBaseOpacity] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('topopress_base_opacity'));
-      if (Number.isFinite(saved) && saved >= 0.1 && saved <= 1) return saved;
+      if (Number.isFinite(saved) && saved >= 0 && saved <= 1) return saved;
     } catch {
       // Ignore storage read errors
     }
@@ -414,6 +414,7 @@ export default function App() {
     kmzIncludeContourLabels: true,
     kmzZoom: 14,
     bakeRasters: true,
+    bakeForegroundLayers: true,
   });
   const [isExportingTiles, setIsExportingTiles] = useState(false);
   const [exportProgressPct, setExportProgressPct] = useState(0);
@@ -693,9 +694,12 @@ export default function App() {
         tileSet,
         baseOpacity,
         baseMapStyle,
-        foregroundBaseLayers: resolvedForegroundBaseLayers
-          .filter((fg) => fg.visible)
-          .map((fg) => ({ source: fg.source, opacity: fg.opacity })),
+        foregroundBaseLayers:
+          tileExportConfig.bakeForegroundLayers !== false
+            ? resolvedForegroundBaseLayers
+                .filter((fg) => fg.visible)
+                .map((fg) => ({ source: fg.source, opacity: fg.opacity }))
+            : [],
         burnRasters: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -748,6 +752,13 @@ export default function App() {
         minZoom: tileExportConfig.minZoom,
         maxZoom: tileExportConfig.maxZoom,
         packageName: tileExportConfig.packageName,
+        baseOpacity,
+        foregroundBaseLayers:
+          tileExportConfig.bakeForegroundLayers !== false
+            ? resolvedForegroundBaseLayers
+                .filter((fg) => fg.visible)
+                .map((fg) => ({ source: fg.source, opacity: fg.opacity }))
+            : [],
         rasterOverlays: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -790,6 +801,13 @@ export default function App() {
         minZoom: tileExportConfig.minZoom,
         maxZoom: tileExportConfig.maxZoom,
         packageName: tileExportConfig.packageName,
+        baseOpacity,
+        foregroundBaseLayers:
+          tileExportConfig.bakeForegroundLayers !== false
+            ? resolvedForegroundBaseLayers
+                .filter((fg) => fg.visible)
+                .map((fg) => ({ source: fg.source, opacity: fg.opacity }))
+            : [],
         rasterOverlays: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -832,9 +850,12 @@ export default function App() {
         source,
         baseOpacity,
         baseMapStyle,
-        foregroundBaseLayers: resolvedForegroundBaseLayers
-          .filter((fg) => fg.visible)
-          .map((fg) => ({ source: fg.source, opacity: fg.opacity })),
+        foregroundBaseLayers:
+          tileExportConfig.bakeForegroundLayers !== false
+            ? resolvedForegroundBaseLayers
+                .filter((fg) => fg.visible)
+                .map((fg) => ({ source: fg.source, opacity: fg.opacity }))
+            : [],
         burnRasters: tileExportConfig.bakeRasters
           ? rasterOverlays.filter((r) => r.visible)
           : undefined,
@@ -2069,6 +2090,10 @@ export default function App() {
               {activeTab === 'export' && (
                 <TileExportPanel
                   baseSources={allBaseSources}
+                  baseOpacity={baseOpacity}
+                  visibleForegroundLayers={resolvedForegroundBaseLayers
+                    .filter((fg) => fg.visible)
+                    .map((fg) => fg.source)}
                   config={tileExportConfig}
                   onChange={(patch) => setTileExportConfig((prev) => ({ ...prev, ...patch }))}
                   aoiBounds={aoiBounds}

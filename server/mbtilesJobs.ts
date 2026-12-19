@@ -10,6 +10,7 @@ export interface MbtilesJobConfig {
   sourceId: string;
   customTemplate?: string;
   format: 'jpg' | 'png';
+  type?: 'baselayer' | 'overlay';
   bounds: { north: number; south: number; east: number; west: number };
   minZoom: number;
   maxZoom: number;
@@ -214,7 +215,7 @@ export function startMbtilesJob(
       const metaStmt = db.prepare('INSERT INTO metadata (name, value) VALUES (?, ?)');
       const metaEntries: [string, string][] = [
         ['name', String(config.name || 'TopoPress Export').slice(0, 120)],
-        ['type', 'baselayer'],
+        ['type', config.type === 'overlay' ? 'overlay' : 'baselayer'],
         ['version', '1.3'],
         ['description', String(config.description || 'Exported with TopoPress').slice(0, 300)],
         ['format', config.format === 'png' ? 'png' : 'jpg'],
